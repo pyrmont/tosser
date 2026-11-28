@@ -153,7 +153,9 @@ rely on this to read the server's output.
 
 ## Command Line
 
-`tosser send FILE` and `tosser receive [DIR]` are Gum subcommands. Both take
+`tosser send FILE` and `tosser receive [DIR]` are Gum subcommands, with
+`:short` aliases `s` and `r` (a parse with an alias still gives the full
+name in `:cmd`). Both take
 `--host` and `--port`; `receive` also takes `--limit` (bytes, or with a K, M
 or G suffix; 2G by default). Gum puts the help text and errors of a
 subcommand on the root of its result as well, so `cli/run` reads them from

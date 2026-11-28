@@ -32,10 +32,12 @@
            "-------------------------------------------"]
    :info {:about "Move files between this computer and a phone on the same network. Tosser prints a QR code that opens a page on the phone, and exits once a transfer completes."}
    :subs ["send"    {:help "Send a file to the phone."
+                     :short "s"
                      :rules [:file {:help "The file to send."
                                     :req? true}
                              |common-rules]}
           "receive" {:help "Receive files from the phone."
+                     :short "r"
                      :rules [:dir {:help "The directory to save files in. (Default: the current directory)"}
                              |common-rules
                              "--limit" {:help    "The largest upload accepted, in bytes or with a suffix of K, M or G (powers of 1024)."

@@ -27,6 +27,11 @@
   (is (thrown? (cli/settings (sub "send" "lib"))))
   (is (thrown? (cli/settings (sub "send" "info.edn" "-p" "65536")))))
 
+(deftest aliases
+  (is (== (cli/settings (sub "send" "info.edn")) (cli/settings (sub "s" "info.edn"))))
+  (is (== (cli/settings (sub "receive" "lib" "-l" "1M"))
+          (cli/settings (sub "r" "lib" "-l" "1M")))))
+
 (deftest receive-settings
   (is (== {:mode :receive :dir "." :host "0.0.0.0" :port 0 :limit server/default-limit}
           (cli/settings (sub "receive"))))

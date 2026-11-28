@@ -39,8 +39,8 @@
 
     Subcommands:
 
-     send       Send a file to the phone.
-     receive    Receive files from the phone.
+     s, send       Send a file to the phone.
+     r, receive    Receive files from the phone.
 
     For more information on each subcommand, type 'tosser help <subcommand>'.
     """)
@@ -75,6 +75,8 @@
   (check "tosser: not a file: nope\n" "send" "nope")
   (check "tosser: not a file: res\n" "send" "res")
   (check "tosser: not a directory: info.edn\n" "receive" "info.edn")
+  (check "tosser: not a file: nope\n" "s" "nope")
+  (check "tosser: not a directory: info.edn\n" "r" "info.edn")
   (check "tosser: invalid size: 5Q\n" "receive" "-l" "5Q")
   (check "tosser: invalid size: 0\n" "receive" "-l" "0")
   (check "tosser: invalid port: http\n" "receive" "-p" "http"))

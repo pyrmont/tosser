@@ -53,8 +53,8 @@ $ wattle apps install https://github.com/pyrmont/tosser
 
 ## Using
 
-Tosser has two subcommands, `send` and `receive`. The computer and the phone
-must be on the same network.
+Tosser has two subcommands, `send` and `receive`, which can be shortened to
+`s` and `r`. The computer and the phone must be on the same network.
 
 ### Sending a File
 
@@ -78,7 +78,7 @@ Options:
 Run `tosser send` with the file and scan the QR code:
 
 ```console
-$ tosser send holiday.mov
+$ tosser s holiday.mov
 ```
 
 The phone's browser downloads the file. On iOS, Safari asks before
@@ -109,7 +109,7 @@ Run `tosser receive` with the directory to save files in and scan the QR
 code:
 
 ```console
-$ tosser receive ~/Downloads
+$ tosser r ~/Downloads
 ```
 
 The page on the phone has a file picker that accepts one or more files.
@@ -125,7 +125,7 @@ will try to work out the computer's address but if it gets it wrong, you can
 specify the address the phone should use by passing `--host`:
 
 ```console
-$ tosser receive --host 192.168.1.20
+$ tosser r --host 192.168.1.20
 ```
 
 ### Checking a File
