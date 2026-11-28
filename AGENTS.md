@@ -55,6 +55,7 @@ tosser/
 ├── .github/workflows/
 │   ├── test.yml         # Builds Wattle, builds Tosser, runs the tests
 │   └── release.yml      # Builds release archives and drafts a GitHub release
+├── .gitattributes       # GitHub shows *.wattle as Clojure; deps/ is vendored
 ├── info.edn             # Project and build declaration
 ├── README.md            # Building, installing and using; the help text
 ├── LICENSE              # MIT
