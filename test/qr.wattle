@@ -1,0 +1,136 @@
+(import ../deps/gum/test :prefix "")
+(import ../lib/qr)
+
+(defn- hex [s]
+  (vec (map #(scan-number $ 16) (string/split " " s))))
+
+(defn- rows->string [m]
+  (string/join "\n" (map (fn [row] (string/join "" (map #(if $ "1" "0") row))) m)))
+
+(deftest sizes
+  (is (= 21 (qr/size 1)))
+  (is (= 45 (qr/size 7)))
+  (is (= 177 (qr/size 40))))
+
+(deftest alignment-positions
+  (is (= [] (qr/alignment-positions 1)))
+  (is (= [6 18] (qr/alignment-positions 2)))
+  (is (= [6 22 38] (qr/alignment-positions 7)))
+  (is (= [6 26 48 70] (qr/alignment-positions 15)))
+  (is (= [6 34 60 86 112 138] (qr/alignment-positions 32)))
+  (is (= [6 30 58 86 114 142 170] (qr/alignment-positions 40))))
+
+(deftest code-word-counts
+  ; Total code words by version, from the standard's table 9.
+  (is (= 26 (qr/raw-codewords 1)))
+  (is (= 44 (qr/raw-codewords 2)))
+  (is (= 196 (qr/raw-codewords 7)))
+  (is (= 346 (qr/raw-codewords 10)))
+  (is (= 3706 (qr/raw-codewords 40)))
+  ; Every version's blocks add up to its code words.
+  (for v qr/min-version (+ 1 qr/max-version)
+    (def bs (qr/blocks (array/new-filled (qr/data-codewords v) 0) v))
+    (is (= (qr/raw-codewords v)
+           (reduce + 0 (map #(+ (length ($ :data)) (length ($ :ecc))) bs)))
+        (string "version " v))))
+
+(deftest capacities
+  ; Bytes at level M, from the standard's table 7.
+  (is (= [14 26 42 62 84 106 122 152 180 213]
+         (vec (map qr/capacity (range 1 11)))))
+  (is (= 2331 (qr/capacity 40)))
+  (is (= 1 (qr/choose-version 0)))
+  (is (= 1 (qr/choose-version 14)))
+  (is (= 2 (qr/choose-version 15)))
+  (is (= 40 (qr/choose-version 2331)))
+  (is (nil? (qr/choose-version 2332))))
+
+(deftest block-structure
+  (defn shape [v]
+    (vec (map #(length ($ :data))
+              (qr/blocks (array/new-filled (qr/data-codewords v) 0) v))))
+  (is (= [16] (shape 1)))
+  (is (= [32 32] (shape 4)))
+  (is (= [38 38 39 39] (shape 8)))
+  (is (= [43 43 43 43 44] (shape 10)))
+  (def v40 (shape 40))
+  (is (= 49 (length v40)))
+  (is (= 18 (length (filter #(= 47 $) v40))))
+  (is (= 31 (length (filter #(= 48 $) v40)))))
+
+(deftest reed-solomon
+  (def d10 (qr/rs-divisor 10))
+  ; ISO/IEC 18004 Annex I: "01234567" at 1-M.
+  (is (= (hex "a5 24 d4 c1 ed 36 c7 87 2c 55")
+         (qr/rs-remainder (hex "10 20 0c 56 61 80 ec 11 ec 11 ec 11 ec 11 ec 11") d10)))
+  ; "HELLO WORLD" at 1-M.
+  (is (= (hex "c4 23 27 77 eb d7 e7 e2 5d 17")
+         (qr/rs-remainder (hex "20 5b 0b 78 d1 72 dc 4d 43 40 ec 11 ec 11 ec 11") d10))))
+
+(deftest data-codewords
+  (is (= (hex "40 16 10 ec 11 ec 11 ec 11 ec 11 ec 11 ec 11 ec")
+         (qr/data-codewords-for "a" 1)))
+  ; Full: no room for the terminator or pad bytes.
+  (is (= 16 (length (qr/data-codewords-for (string/repeat "x" 14) 1))))
+  (is (thrown? (qr/data-codewords-for (string/repeat "x" 15) 1)))
+  ; Versions 10 and above use a 16-bit count.
+  (is (= (hex "40 00 16 10") (slice (qr/data-codewords-for "a" 10) 0 4))))
+
+(deftest format-bits
+  ; Level M, masks 0 to 7, from the standard's table C.1.
+  (is (= [2r101010000010010 2r101000100100101 2r101111001111100 2r101101101001011
+          2r100010111111001 2r100000011001110 2r100111110010111 2r100101010100000]
+         (vec (map qr/format-bits (range 0 8))))))
+
+(deftest version-bits
+  ; From the standard's table D.1.
+  (is (= 0x07C94 (qr/version-bits 7)))
+  (is (= 0x085BC (qr/version-bits 8)))
+  (is (= 0x1B08E (qr/version-bits 27)))
+  (is (= 0x28C69 (qr/version-bits 40))))
+
+(deftest data-order
+  (defn check [v]
+    (def order (qr/data-order v))
+    (def f (qr/function-map v))
+    (def n (qr/size v))
+    ; Each data module once, none of them a function module.
+    (is (= (length order) (length (distinct order))) (string "version " v))
+    (is (= (- (* n n) (reduce + 0 (map #(length (filter identity $)) f)))
+           (length order))
+        (string "version " v))
+    ; What is left over are remainder bits, fewer than a code word.
+    (is (< (- (length order) (* 8 (qr/raw-codewords v))) 8) (string "version " v)))
+  (each v [1 2 7 21 40] (check v))
+  (is (= [[20 20] [19 20] [20 19] [19 19]] (slice (qr/data-order 1) 0 4))))
+
+(deftest masks
+  (is (qr/mask? 0 0 0))
+  (is (not (qr/mask? 0 1 0)))
+  (is (qr/mask? 1 5 2))
+  (is (qr/mask? 2 3 1))
+  (is (qr/mask? 5 0 7))
+  (is (thrown? (qr/mask? 8 0 0))))
+
+(deftest symbols
+  ; Each fixture holds its input on the first line and the expected matrix
+  ; after it, made with macOS Core Image's CIQRCodeGenerator at level M.
+  (def dir "res/fixtures/qr")
+  (each name (sort (os/dir dir))
+    (def [input & rows] (string/split "\n" (string/trim (slurp (string dir "/" name)))))
+    (def m (qr/encode input))
+    (is (= (length rows) (length m)) name)
+    (is (= (string/join "\n" rows) (rows->string m)) name)))
+
+(deftest encode
+  (def m (qr/encode "hello"))
+  (is (vector? m))
+  (is (vector? (first m)))
+  (is (= 21 (length m)))
+  (is (= (rows->string m) (rows->string (qr/encode !"hello"))))
+  (is (not= (rows->string (qr/encode "hello" :mask 0))
+            (rows->string (qr/encode "hello" :mask 1))))
+  (is (thrown? (qr/encode (string/repeat "x" 2332))))
+  (is (thrown? (qr/encode (string/repeat "x" 15) :version 1))))
+
+(run-tests!)

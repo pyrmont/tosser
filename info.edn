@@ -1,0 +1,8 @@
+{:name "tosser"
+ :group "net.inqk"
+ :version "DEVEL"
+ :description "Move files between a computer and a phone with a QR code"
+ :author "Michael Camilleri"
+ :license "MIT"
+ :url "https://github.com/pyrmont/tosser"
+ :exes [{:type :native :name "tosser" :entry "lib/cli.wattle"}]}

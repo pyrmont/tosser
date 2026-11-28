@@ -1,0 +1,62 @@
+(import ../deps/gum/test :prefix "")
+(import ../lib/qr)
+(import ../lib/render)
+
+(def- m (qr/encode "hello"))
+
+(defn- lines
+  "Splits rendered text into lines, dropping the final line break only."
+  [s]
+  (string/split "\n" (string/slice s 0 -2)))
+
+(defn- width
+  "Returns the number of characters in a line of block characters."
+  [line]
+  (reduce (fn [s c] (string/replace-all c "x" s)) line ["█" "▀" "▄"]))
+
+(deftest plain-size
+  ; 21 modules and a quiet zone of 2 on each side: 25 columns and 13 lines,
+  ; the last of which pairs the final row with a blank one.
+  (def ls (lines (render/plain m)))
+  (is (= 13 (length ls)))
+  (is (every? (map #(= 25 (length (width $))) ls))))
+
+(deftest plain-quiet-zone
+  (def ls (lines (render/plain m)))
+  (is (= (string/repeat " " 25) (first ls)))
+  ; The second line pairs the first two rows of the finder patterns.
+  (is (string/has-prefix? "  █▀▀▀▀▀█ " (get ls 1))))
+
+(deftest wider-quiet-zone
+  (def ls (lines (render/plain m :quiet-zone 4)))
+  (is (= 15 (length ls)))
+  (is (every? (map #(= 29 (length (width $))) ls)))
+  (is (= (string/repeat " " 29) (get ls 1)))
+  (is (string/has-prefix? "    █▀▀▀▀▀█ " (get ls 2))))
+
+(deftest no-quiet-zone
+  (def ls (lines (render/plain m :quiet-zone 0)))
+  (is (= 11 (length ls)))
+  (is (string/has-prefix? "█▀▀▀▀▀█ " (first ls))))
+
+(deftest plain-invert
+  (def ls (lines (render/plain m :invert true)))
+  (is (= (string/repeat "█" 25) (first ls))))
+
+(deftest small-matrix
+  ; One dark module in a 1×1 matrix: 5×5 with the quiet zone, padded to six
+  ; rows, so three lines. The dark module is the top half of the second.
+  (def ls (lines (render/plain [[true]])))
+  (is (= 3 (length ls)))
+  (is (= "  ▀  " (get ls 1)))
+  (is (= "     " (get ls 2))))
+
+(deftest ansi
+  (def ls (lines (render/ansi [[true]])))
+  (is (= 3 (length ls)))
+  ; Light over light, then dark over light at the module, then light again.
+  (is (= "\e[97;107m▀▀\e[30;107m▀\e[97;107m▀▀\e[0m" (get ls 1)))
+  (is (= "\e[97;107m▀▀▀▀▀\e[0m" (first ls)))
+  (is (= 5 (length (lines (render/ansi [[true]] :quiet-zone 4))))))
+
+(run-tests!)

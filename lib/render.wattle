@@ -1,0 +1,77 @@
+; Draws a QR matrix (from `qr/encode`) as text for a terminal. Each line of
+; text covers two rows of modules, using the half block characters, and the
+; symbol is surrounded by a quiet zone of light modules.
+;
+; The standard asks for a quiet zone of four modules. Two is enough for phone
+; cameras and takes less of the terminal, so that is the default.
+
+(def quiet-zone
+  "The default width of the light border around a symbol, in modules."
+  2)
+
+(defn- padded
+  "Returns m with a quiet zone q modules wide on every side and, when the
+  number of rows is odd, one more light row at the bottom, so that rows pair
+  up."
+  [m q]
+  (def n (+ (length m) (* 2 q)))
+  (def blank (array/new-filled n false))
+  (def side (array/new-filled q false))
+  (def rows ![])
+  (repeat q (array/push! rows blank))
+  (each row m (array/push! rows [|side |row |side]))
+  (repeat q (array/push! rows blank))
+  (when (odd? (length rows)) (array/push! rows blank))
+  rows)
+
+(def- esc "\e[")
+
+(defn ansi
+  """
+  Returns m drawn with ANSI colours: each character is an upper half block
+  whose foreground is the upper module and whose background is the lower
+  one. Dark modules are black and light ones bright white, so the symbol
+  reads the same on light and dark terminals. :quiet-zone sets the width of
+  the border, in modules.
+  """
+  [m & {:keys [quiet-zone] :or {quiet-zone quiet-zone}}]
+  (def rows (padded m quiet-zone))
+  (def out !"")
+  (loop [y :range [0 (length rows) 2]]
+    (def top (get rows y))
+    (def bottom (get rows (+ y 1)))
+    (var current nil)
+    (for x 0 (length top)
+      (def colours [(get top x) (get bottom x)])
+      (unless (= colours current)
+        (buffer/push! out esc (if (get top x) "30" "97") ";"
+                      (if (get bottom x) "40" "107") "m")
+        (set current colours))
+      (buffer/push! out "▀"))
+    (buffer/push! out esc "0m\n"))
+  (string out))
+
+(defn plain
+  """
+  Returns m drawn without colours, as half and full blocks for dark modules
+  and spaces for light ones. This suits a terminal with dark text on a light
+  background. With :invert, dark modules are drawn as spaces instead, which
+  suits light text on a dark background. :quiet-zone sets the width of the
+  border, in modules.
+  """
+  [m & {:keys [invert quiet-zone] :or {quiet-zone quiet-zone}}]
+  (def rows (padded m quiet-zone))
+  (def out !"")
+  (loop [y :range [0 (length rows) 2]]
+    (def top (get rows y))
+    (def bottom (get rows (+ y 1)))
+    (for x 0 (length top)
+      (def t (not= (truthy? (get top x)) (truthy? invert)))
+      (def b (not= (truthy? (get bottom x)) (truthy? invert)))
+      (buffer/push! out (cond
+                          (and t b) "█"
+                          t "▀"
+                          b "▄"
+                          " ")))
+    (buffer/push! out "\n"))
+  (string out))

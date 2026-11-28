@@ -1,0 +1,486 @@
+; A QR code encoder, following ISO/IEC 18004. It encodes bytes in byte mode
+; at error correction level M, in the smallest version (1 to 40) that holds
+; them. `encode` returns the symbol as a vector of rows, each a vector of
+; booleans in which true is a dark module.
+;
+; Coordinates are x for the column and y for the row, both from the top
+; left. While a symbol is built, its modules are held in arrays of arrays,
+; indexed by row and then column.
+
+;;; Tables
+
+(def- ecc-lengths
+  "The error correction code words in each block at level M, by version."
+  [10 16 26 18 24 16 18 22 22 26 30 22 22 24 24 28 28 26 26 26
+   26 28 28 28 28 28 28 28 28 28 28 28 28 28 28 28 28 28 28 28])
+
+(def- block-counts
+  "The number of error correction blocks at level M, by version."
+  [1 1 1 2 2 4 4 4 5 5 5 8 9 9 10 10 11 13 14 16
+   17 17 18 20 21 23 25 26 28 29 31 33 35 37 38 40 43 45 47 49])
+
+(def min-version 1)
+(def max-version 40)
+
+(defn size
+  "Returns the width of a symbol of version v, in modules."
+  [v]
+  (+ 17 (* 4 v)))
+
+(defn ecc-length
+  "Returns the error correction code words in each block of version v."
+  [v]
+  (get ecc-lengths (- v 1)))
+
+(defn block-count
+  "Returns the number of blocks in version v."
+  [v]
+  (get block-counts (- v 1)))
+
+(defn alignment-positions
+  """
+  Returns the rows (and columns) at which the centres of the alignment
+  patterns of version v lie, in ascending order. Version 1 has none.
+  """
+  [v]
+  (if (= v 1)
+    []
+    (do
+      (def n (+ 2 (div v 7)))
+      (def step (if (= v 32)
+                  26
+                  (* 2 (div (+ (* 4 v) (* 2 n) 1) (- (* 2 n) 2)))))
+      (def last-pos (- (size v) 7))
+      (vec (seq [i :range [0 n]]
+             (if (= i 0) 6 (- last-pos (* step (- n 1 i)))))))))
+
+(defn raw-codewords
+  """
+  Returns the number of code words, data and error correction, that version
+  v holds: the modules left after the function patterns and the format and
+  version information, divided by eight. Any remainder bits are not counted.
+  """
+  [v]
+  (var modules (+ 64 (* v (+ 128 (* 16 v)))))
+  (when (>= v 2)
+    (def n (+ 2 (div v 7)))
+    (-= modules (- (* n (- (* 25 n) 10)) 55))
+    (when (>= v 7)
+      (-= modules 36)))
+  (div modules 8))
+
+(defn data-codewords
+  "Returns the number of data code words that version v holds at level M."
+  [v]
+  (- (raw-codewords v) (* (ecc-length v) (block-count v))))
+
+(defn- count-length
+  "Returns the width in bits of the character count for byte mode."
+  [v]
+  (if (< v 10) 8 16))
+
+(defn capacity
+  "Returns the number of bytes that version v holds in byte mode at level M."
+  [v]
+  (div (- (* 8 (data-codewords v)) 4 (count-length v)) 8))
+
+(defn choose-version
+  "Returns the smallest version that holds n bytes, or nil if none does."
+  [n]
+  (find #(<= n (capacity $)) (range min-version (+ 1 max-version))))
+
+;;; Galois field
+
+; GF(256) with the reducing polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11D).
+(def- gf
+  (do
+    (def exp (array/new-filled 512 0))
+    (def log (array/new-filled 256 0))
+    (var x 1)
+    (for i 0 255
+      (put! exp i x)
+      (put! log x i)
+      (set x (blshift x 1))
+      (when (> x 255)
+        (set x (bxor x 0x11D))))
+    (for i 255 512
+      (put! exp i (get exp (- i 255))))
+    {:exp (vec exp) :log (vec log)}))
+
+(defn- gf-mul [a b]
+  (if (or (zero? a) (zero? b))
+    0
+    (get (gf :exp) (+ (get (gf :log) a) (get (gf :log) b)))))
+
+;;; Reed-Solomon
+
+(defn rs-divisor
+  """
+  Returns the generator polynomial of the given degree, the product of
+  (x - 2^i) for i from 0 below degree. The coefficients run from the highest
+  power to the lowest, and the leading coefficient, always 1, is left out.
+  """
+  [degree]
+  (def result (array/new-filled degree 0))
+  (put! result (- degree 1) 1)
+  (var root 1)
+  (repeat degree
+    (for j 0 degree
+      (put! result j (gf-mul (get result j) root))
+      (when (< (+ j 1) degree)
+        (put! result j (bxor (get result j) (get result (+ j 1))))))
+    (set root (gf-mul root 2)))
+  (vec result))
+
+(defn rs-remainder
+  """
+  Returns the error correction code words for data, the remainder of
+  dividing data by divisor (from `rs-divisor`).
+  """
+  [data divisor]
+  (def n (length divisor))
+  (def result (array/new-filled n 0))
+  (each b data
+    (def factor (bxor b (get result 0)))
+    (array/remove! result 0)
+    (array/push! result 0)
+    (for i 0 n
+      (put! result i (bxor (get result i) (gf-mul (get divisor i) factor)))))
+  (vec result))
+
+;;; Code words
+
+(defn- push-bits!
+  "Appends the low len bits of value to bits, most significant first."
+  [bits value len]
+  (for i 0 len
+    (array/push! bits (band 1 (brshift value (- len 1 i))))))
+
+(defn data-codewords-for
+  """
+  Returns the data code words of version v for bytes: the mode indicator,
+  the character count, the bytes, a terminator, and padding to fill the
+  version's data capacity.
+  """
+  [bytes v]
+  (def cap (* 8 (data-codewords v)))
+  (def bits ![])
+  (push-bits! bits 2r0100 4)
+  (push-bits! bits (length bytes) (count-length v))
+  (each b bytes
+    (push-bits! bits b 8))
+  (assertf (<= (length bits) cap) "data too long for version %d" v)
+  (push-bits! bits 0 (min 4 (- cap (length bits))))
+  (push-bits! bits 0 (% (- 8 (% (length bits) 8)) 8))
+  (def words ![])
+  (for i 0 (div (length bits) 8)
+    (var w 0)
+    (for j 0 8
+      (set w (bor (blshift w 1) (get bits (+ (* 8 i) j)))))
+    (array/push! words w))
+  (var pad 0xEC)
+  (while (< (length words) (data-codewords v))
+    (array/push! words pad)
+    (set pad (if (= pad 0xEC) 0x11 0xEC)))
+  (vec words))
+
+(defn blocks
+  """
+  Splits the data code words of version v into its blocks. Returns a vector
+  of maps, each with the block's `:data` and its error correction code words
+  in `:ecc`. The short blocks come first; each long block has one more data
+  code word.
+  """
+  [data v]
+  (def n (block-count v))
+  (def ecc-len (ecc-length v))
+  (def raw (raw-codewords v))
+  (def short-count (- n (% raw n)))
+  (def short-data (- (div raw n) ecc-len))
+  (def divisor (rs-divisor ecc-len))
+  (var k 0)
+  (vec (seq [i :range [0 n]]
+         (def len (if (< i short-count) short-data (+ 1 short-data)))
+         (def block (vec (seq [j :range [k (+ k len)]] (get data j))))
+         (+= k len)
+         {:data block :ecc (rs-remainder block divisor)})))
+
+(defn interleave
+  """
+  Returns the code words of blocks in the order they are placed: the first
+  data code word of each block, then the second, and so on, followed by the
+  error correction code words in the same way.
+  """
+  [blocks]
+  (def out ![])
+  (def longest (max |(map #(length ($ :data)) blocks)))
+  (for i 0 longest
+    (each b blocks
+      (when (< i (length (b :data)))
+        (array/push! out (get (b :data) i)))))
+  (for i 0 (length ((first blocks) :ecc))
+    (each b blocks
+      (array/push! out (get (b :ecc) i))))
+  (vec out))
+
+;;; Format and version information
+
+(defn format-bits
+  """
+  Returns the 15 bits of format information for level M and mask: the five
+  data bits, ten BCH error correction bits, and the mask pattern 0x5412
+  applied over them.
+  """
+  [mask]
+  (def data mask) ; level M is 0b00
+  (var rem data)
+  (repeat 10
+    (set rem (bxor (blshift rem 1) (* (brshift rem 9) 0x537))))
+  (bxor (bor (blshift data 10) rem) 0x5412))
+
+(defn version-bits
+  "Returns the 18 bits of version information for version v (7 and above)."
+  [v]
+  (var rem v)
+  (repeat 12
+    (set rem (bxor (blshift rem 1) (* (brshift rem 11) 0x1F25))))
+  (bor (blshift v 12) rem))
+
+(defn- bit? [x i]
+  (= 1 (band 1 (brshift x i))))
+
+;;; Symbol
+
+(defn- grid [n]
+  (def rows (array/new n))
+  (repeat n
+    (array/push! rows (array/new-filled n false)))
+  rows)
+
+(defn- set-function! [sym x y dark]
+  (put! (get (sym :modules) y) x dark)
+  (put! (get (sym :function) y) x true))
+
+(defn- draw-finder! [sym cx cy]
+  (def n (sym :size))
+  (for dy -4 5
+    (for dx -4 5
+      (def x (+ cx dx))
+      (def y (+ cy dy))
+      (when (and (<= 0 x) (< x n) (<= 0 y) (< y n))
+        (def d (max (math/abs dx) (math/abs dy)))
+        (set-function! sym x y (not (or (= d 2) (= d 4))))))))
+
+(defn- draw-alignment! [sym cx cy]
+  (for dy -2 3
+    (for dx -2 3
+      (set-function! sym (+ cx dx) (+ cy dy)
+                     (not= 1 (max (math/abs dx) (math/abs dy)))))))
+
+(defn- draw-format! [sym mask]
+  (def n (sym :size))
+  (def bits (format-bits mask))
+  ; The copy around the top left finder.
+  (for i 0 6
+    (set-function! sym 8 i (bit? bits i)))
+  (set-function! sym 8 7 (bit? bits 6))
+  (set-function! sym 8 8 (bit? bits 7))
+  (set-function! sym 7 8 (bit? bits 8))
+  (for i 9 15
+    (set-function! sym (- 14 i) 8 (bit? bits i)))
+  ; The copy split between the top right and bottom left finders.
+  (for i 0 8
+    (set-function! sym (- n 1 i) 8 (bit? bits i)))
+  (for i 8 15
+    (set-function! sym 8 (+ (- n 15) i) (bit? bits i)))
+  ; The dark module.
+  (set-function! sym 8 (- n 8) true))
+
+(defn- draw-version! [sym]
+  (def v (sym :version))
+  (when (>= v 7)
+    (def n (sym :size))
+    (def bits (version-bits v))
+    (for i 0 18
+      (def a (+ (- n 11) (% i 3)))
+      (def b (div i 3))
+      (set-function! sym a b (bit? bits i))
+      (set-function! sym b a (bit? bits i)))))
+
+(defn- draw-function-patterns! [sym]
+  (def n (sym :size))
+  (for i 0 n
+    (set-function! sym 6 i (even? i))
+    (set-function! sym i 6 (even? i)))
+  (draw-finder! sym 3 3)
+  (draw-finder! sym (- n 4) 3)
+  (draw-finder! sym 3 (- n 4))
+  (def ps (alignment-positions (sym :version)))
+  (def last-i (- (length ps) 1))
+  (for i 0 (length ps)
+    (for j 0 (length ps)
+      (unless (or (and (= i 0) (= j 0))
+                  (and (= i 0) (= j last-i))
+                  (and (= i last-i) (= j 0)))
+        (draw-alignment! sym (get ps i) (get ps j)))))
+  ; Reserve the format area; the real bits are drawn once a mask is chosen.
+  (draw-format! sym 0)
+  (draw-version! sym))
+
+(defn- new-symbol [v]
+  (def n (size v))
+  (def sym {:version v :size n :modules (grid n) :function (grid n)})
+  (draw-function-patterns! sym)
+  sym)
+
+(defn function-map
+  """
+  Returns a matrix, in the same form as `encode`'s, in which true marks the
+  modules of a symbol of version v that hold function patterns or format or
+  version information rather than data.
+  """
+  [v]
+  (vec (map vec ((new-symbol v) :function))))
+
+(defn data-order
+  """
+  Returns the coordinates, as [x y] vectors, of the data modules of version
+  v in the order bits are placed: up and down two-module columns from the
+  right, skipping the vertical timing pattern.
+  """
+  [v]
+  (def sym (new-symbol v))
+  (def n (sym :size))
+  (def f (sym :function))
+  (def out ![])
+  (var right (- n 1))
+  (while (>= right 1)
+    (when (= right 6)
+      (set right 5))
+    (def upward (zero? (band 2 (+ right 1))))
+    (for vert 0 n
+      (def y (if upward (- n 1 vert) vert))
+      (for j 0 2
+        (def x (- right j))
+        (unless (get (get f y) x)
+          (array/push! out [x y]))))
+    (-= right 2))
+  (vec out))
+
+(defn- draw-codewords! [sym words]
+  (def total (* 8 (length words)))
+  (var i 0)
+  (each [x y] (data-order (sym :version))
+    (when (< i total)
+      (def w (get words (brshift i 3)))
+      (put! (get (sym :modules) y) x (bit? w (- 7 (band i 7))))
+      (++ i))))
+
+(defn mask?
+  "Returns whether mask pattern mask inverts the module at x and y."
+  [mask x y]
+  (case mask
+    0 (zero? (% (+ x y) 2))
+    1 (zero? (% y 2))
+    2 (zero? (% x 3))
+    3 (zero? (% (+ x y) 3))
+    4 (zero? (% (+ (div x 3) (div y 2)) 2))
+    5 (zero? (+ (% (* x y) 2) (% (* x y) 3)))
+    6 (zero? (% (+ (% (* x y) 2) (% (* x y) 3)) 2))
+    7 (zero? (% (+ (% (+ x y) 2) (% (* x y) 3)) 2))
+    (errorf "invalid mask: %p" mask)))
+
+(defn- apply-mask! [sym mask]
+  (def n (sym :size))
+  (def m (sym :modules))
+  (def f (sym :function))
+  (for y 0 n
+    (for x 0 n
+      (when (and (not (get (get f y) x)) (mask? mask x y))
+        (put! (get m y) x (not (get (get m y) x)))))))
+
+;;; Penalty
+
+(def- finder-like
+  "Runs that look like a finder pattern, 1:1:3:1:1 with four light modules on
+  one side, for the third penalty rule."
+  [[false false false false true false true true true false true]
+   [true false true true true false true false false false false]])
+
+(defn- line-penalty
+  "Returns the penalty for rules 1 and 3 along one line of n modules."
+  [cell n]
+  (var score 0)
+  (var run 1)
+  (for i 1 n
+    (if (= (cell i) (cell (- i 1)))
+      (++ run)
+      (do
+        (when (>= run 5) (+= score (- run 2)))
+        (set run 1))))
+  (when (>= run 5) (+= score (- run 2)))
+  ; Modules outside the symbol are light, as the quiet zone is.
+  (defn at [i] (and (<= 0 i) (< i n) (cell i)))
+  (for s -4 n
+    (each p finder-like
+      (when (every? (seq [j :range [0 11]] (= (at (+ s j)) (get p j))))
+        (+= score 40))))
+  score)
+
+(defn penalty
+  "Returns the penalty score of a matrix of modules under the four rules."
+  [m]
+  (def n (length m))
+  (defn at [x y] (get (get m y) x))
+  (var score 0)
+  (for y 0 n
+    (+= score (line-penalty #(at $ y) n)))
+  (for x 0 n
+    (+= score (line-penalty #(at x $) n)))
+  (for y 0 (- n 1)
+    (for x 0 (- n 1)
+      (def c (at x y))
+      (when (and (= c (at (+ x 1) y)) (= c (at x (+ y 1))) (= c (at (+ x 1) (+ y 1))))
+        (+= score 3))))
+  (var dark 0)
+  (for y 0 n
+    (for x 0 n
+      (when (at x y) (++ dark))))
+  (def total (* n n))
+  (def k (- (div (+ (math/abs (- (* 20 dark) (* 10 total))) total -1) total) 1))
+  (+ score (* 10 k)))
+
+;;; Encoding
+
+(defn encode
+  """
+  Returns the QR code for data, a string or buffer, at level M as a vector
+  of rows of booleans, true for dark. The version is the smallest that holds
+  data unless :version is given, and the mask is the one with the lowest
+  penalty unless :mask is given. Raises an error if data does not fit.
+  """
+  [data & {:keys [version mask]}]
+  (def bytes (string data))
+  (def v (or version (choose-version (length bytes))))
+  (assertf v "data too long for a QR code: %d bytes" (length bytes))
+  (assertf (<= (length bytes) (capacity v))
+           "data too long for version %d: %d bytes" v (length bytes))
+  (def sym (new-symbol v))
+  (draw-codewords! sym (interleave (blocks (data-codewords-for bytes v) v)))
+  (def chosen
+    (or mask
+        (do
+          (var best nil)
+          (var best-score nil)
+          (for k 0 8
+            (apply-mask! sym k)
+            (draw-format! sym k)
+            (def s (penalty (sym :modules)))
+            (when (or (nil? best-score) (< s best-score))
+              (set best k)
+              (set best-score s))
+            (apply-mask! sym k))
+          best)))
+  (apply-mask! sym chosen)
+  (draw-format! sym chosen)
+  (vec (map vec (sym :modules))))
