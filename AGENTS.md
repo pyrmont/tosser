@@ -55,6 +55,8 @@ tosser/
 ├── .github/workflows/
 │   └── test.yml         # Builds Wattle, builds Tosser, runs the tests
 ├── info.edn             # Project and build declaration
+├── README.md            # Building, installing and using; the help text
+├── LICENSE              # MIT
 ├── CHANGELOG.md         # Changes by release, with an Unreleased section
 └── RELEASING.md         # Steps for making a release
 ```
