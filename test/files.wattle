@@ -1,0 +1,88 @@
+(import ../deps/gum/test :prefix "")
+(import ../res/helpers/util :as h)
+(import ../lib/files)
+
+(def- dir "tmp/test/files")
+
+(defn- fresh-dir []
+  (h/rmrf dir)
+  (h/mkdirp dir)
+  dir)
+
+(deftest base-name
+  (is (= "photo.jpg" (files/base-name "photo.jpg")))
+  (is (= "photo.jpg" (files/base-name "a/b/photo.jpg")))
+  (is (= "photo.jpg" (files/base-name "C:\\Users\\me\\photo.jpg")))
+  (is (= "photo.jpg" (files/base-name "a\\b/photo.jpg")))
+  (is (= "" (files/base-name "a/"))))
+
+(deftest safe-name
+  (is (= "photo.jpg" (files/safe-name "photo.jpg")))
+  (is (= "photo.jpg" (files/safe-name "../../photo.jpg")))
+  (is (= "photo.jpg" (files/safe-name "/etc/photo.jpg")))
+  (is (= "photo.jpg" (files/safe-name !"photo.jpg")))
+  (is (= ".hidden" (files/safe-name ".hidden")))
+  (is (= "a..b" (files/safe-name "a..b")))
+  (is (= "café.txt" (files/safe-name "café.txt")))
+  (is (= "with space" (files/safe-name "with space")))
+  (is (nil? (files/safe-name "")))
+  (is (nil? (files/safe-name ".")))
+  (is (nil? (files/safe-name "..")))
+  (is (nil? (files/safe-name "a/..")))
+  (is (nil? (files/safe-name "a\\..")))
+  (is (nil? (files/safe-name "dir/")))
+  (is (nil? (files/safe-name "a\0b")))
+  (is (nil? (files/safe-name "a\nb")))
+  (is (nil? (files/safe-name "a\e[31mb")))
+  (is (nil? (files/safe-name "a\x7Fb")))
+  (is (= 255 (length (files/safe-name (string/repeat "x" 255)))))
+  (is (nil? (files/safe-name (string/repeat "x" 256))))
+  (is (nil? (files/safe-name nil)))
+  (is (nil? (files/safe-name 1))))
+
+(deftest numbered
+  (is (= "photo (1).jpg" (files/numbered "photo.jpg" 1)))
+  (is (= "photo (12).jpg" (files/numbered "photo.jpg" 12)))
+  (is (= "archive.tar (1).gz" (files/numbered "archive.tar.gz" 1)))
+  (is (= "README (1)" (files/numbered "README" 1)))
+  (is (= ".hidden (1)" (files/numbered ".hidden" 1)))
+  (is (= ".hidden (1).txt" (files/numbered ".hidden.txt" 1)))
+  (is (= "file (1)." (files/numbered "file." 1))))
+
+(defn- write-and-close [{stream :stream} text]
+  (ev/write stream text)
+  (ev/close stream))
+
+(deftest create
+  (def d (fresh-dir))
+  (def a (files/create d "photo.jpg"))
+  (is (= (string d "/photo.jpg") (a :path)))
+  (write-and-close a "first")
+  (def b (files/create d "photo.jpg"))
+  (is (= (string d "/photo (1).jpg") (b :path)))
+  (write-and-close b "second")
+  (def c (files/create d "photo.jpg"))
+  (is (= (string d "/photo (2).jpg") (c :path)))
+  (write-and-close c "third")
+  ; Nothing was overwritten.
+  (is (= "first" (string (slurp (string d "/photo.jpg")))))
+  (is (= "second" (string (slurp (string d "/photo (1).jpg")))))
+  (is (= 8r644 (os/stat (a :path) :int-permissions))))
+
+(deftest create-skips-links-and-directories
+  (def d (fresh-dir))
+  (h/mkdirp (string d "/outside"))
+  ; A dangling link: an open that followed it would create outside/target.
+  (os/symlink "outside/target" (string d "/notes.txt"))
+  (os/mkdir (string d "/notes (1).txt"))
+  (def f (files/create d "notes.txt"))
+  (is (= (string d "/notes (2).txt") (f :path)))
+  (write-and-close f "safe")
+  (is (nil? (os/stat (string d "/outside/target"))))
+  (is (= :link (os/lstat (string d "/notes.txt") :mode))))
+
+(deftest create-missing-dir
+  (is (thrown? (files/create "tmp/test/files-missing/none" "a.txt"))))
+
+(defer (h/rmrf dir)
+  (run-tests!))

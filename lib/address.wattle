@@ -1,0 +1,53 @@
+; The address a phone on the same network can reach this machine at, the
+; token that guards the server, and the URL that the QR code holds.
+
+(def probe-host
+  "An address outside any local network (TEST-NET-1, from RFC 5737), used to
+  find the interface that outgoing traffic leaves by."
+  "192.0.2.1")
+
+(def token-bytes
+  "The number of random bytes in a token."
+  16)
+
+(defn- wildcard? [host]
+  (or (= host "0.0.0.0") (= host "::")))
+
+(defn lan-address
+  """
+  Returns the address of the interface that traffic to the wider network
+  leaves by, as a string, or nil if there is none (with no network, for
+  example). Connecting a datagram socket sends nothing; it only chooses a
+  route, whose local end `net/localname` reports.
+  """
+  []
+  (try
+    (do
+      (def s (net/connect probe-host 9 :datagram))
+      (defer (net/close s)
+        (def [host _] (net/localname s))
+        (unless (wildcard? host) host)))
+    ([_] nil)))
+
+(defn advertised-host
+  """
+  Returns the host to put in the URL for a server listening on host: the
+  LAN address when host is a wildcard address, otherwise host itself.
+  Returns nil when host is a wildcard and there is no LAN address.
+  """
+  [host]
+  (if (wildcard? host) (lan-address) host))
+
+(defn token
+  "Returns a new random token, `token-bytes` bytes as lowercase hex."
+  []
+  (def out !"")
+  (each b (os/cryptorand token-bytes)
+    (buffer/push! out (string/format "%02x" b)))
+  (string out))
+
+(defn url
+  "Returns the URL of the server at host and port that the token guards."
+  [host port token]
+  (def h (if (string/find ":" host) (string "[" host "]") host))
+  (string "http://" h ":" port "/" token))

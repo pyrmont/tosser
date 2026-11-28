@@ -1,0 +1,74 @@
+; Names for received files. A name from an upload is reduced to its last
+; component and refused if what is left could name anything other than a
+; new file in the destination directory. A file is created with an exclusive
+; open, so an existing file, or a symlink, is never written through; a name
+; that is taken gets a numbered suffix instead.
+
+(def max-name-length
+  "The longest name, in bytes, that is accepted."
+  255)
+
+(def max-suffix
+  "The highest number tried as a suffix before giving up."
+  9999)
+
+(defn base-name
+  """
+  Returns the part of name after its last `/` or `\`. Some browsers send a
+  full path as the name of an uploaded file.
+  """
+  [name]
+  (def i (max -1 |(map #(or (last (string/find-all $ name)) -1) ["/" "\\"])))
+  (string/slice name (+ i 1)))
+
+(defn- control? [b]
+  (or (< b 0x20) (= b 0x7F)))
+
+(defn safe-name
+  """
+  Returns the base name of name if it can be used as the name of a new file
+  in a directory, or nil if not: if it is empty, `.` or `..`, longer than
+  `max-name-length` bytes, or holds a NUL byte or another control character.
+  """
+  [name]
+  (when (or (string? name) (buffer? name))
+    (def base (base-name (string name)))
+    (unless (or (empty? base)
+                (= base ".")
+                (= base "..")
+                (> (length base) max-name-length)
+                (find control? base))
+      base)))
+
+(defn numbered
+  """
+  Returns name with ` (n)` before its extension: `photo.jpg` becomes
+  `photo (1).jpg`. A leading dot does not start an extension.
+  """
+  [name n]
+  (def i (last (string/find-all "." name)))
+  (if (and i (> i 0))
+    (string (string/slice name 0 i) " (" n ")" (string/slice name i))
+    (string name " (" n ")")))
+
+(defn create
+  """
+  Creates a new file for name, a name from `safe-name`, in dir, opening it
+  for writing. If the name is taken, tries `numbered` names from 1 up.
+  Returns a map of the `:path` and the open `:stream`. Raises an error if no
+  name is free or the file cannot be created.
+  """
+  [dir name]
+  (var result nil)
+  (var n 0)
+  (while (nil? result)
+    (assertf (<= n max-suffix) "no free name for %s in %s" name dir)
+    (def path (string dir "/" (if (zero? n) name (numbered name n))))
+    (try
+      (set result {:path path :stream (os/open path :wce 8r644)})
+      ([e]
+        ; Taken by a file, a directory or a symlink: try the next number.
+        (unless (os/lstat path)
+          (error e))))
+    (++ n))
+  result)

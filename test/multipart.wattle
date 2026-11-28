@@ -1,0 +1,146 @@
+(import ../deps/gum/test :prefix "")
+(import ../lib/multipart)
+
+(def- b "----WebKitFormBoundary7MA4YWxkTrZu0gW")
+
+(defn- body
+  "Builds a body from parts, each a vector of a header block and content."
+  [parts & {:keys [preamble epilogue] :or {preamble "" epilogue ""}}]
+  (def out !"")
+  (buffer/push! out preamble)
+  (each [headers content] parts
+    (buffer/push! out "--" b "\r\n" headers "\r\n\r\n" content "\r\n"))
+  (buffer/push! out "--" b "--\r\n" epilogue)
+  (string out))
+
+(defn- file-headers [filename]
+  (string "Content-Disposition: form-data; name=\"files\"; filename=\"" filename "\"\r\n"
+          "Content-Type: application/octet-stream"))
+
+(defn- parse
+  """
+  Feeds s to a parser in chunks of the given sizes, cycling through them,
+  and returns the parts as a vector of maps of :headers and :data.
+  """
+  [s & {:keys [chunks finish] :or {chunks [(length s)] finish true}}]
+  (def parts ![])
+  (var current nil)
+  (def p (multipart/parser b {:part (fn [h] (set current {:headers h :data !""}))
+                              :data (fn [d] (buffer/push! (current :data) d))
+                              :end (fn []
+                                     (array/push! parts (assoc current :data (string (current :data))))
+                                     (set current nil))}))
+  (var at 0)
+  (var k 0)
+  (while (< at (length s))
+    (def n (max 1 (get chunks (% k (length chunks)))))
+    ((p :feed) (string/slice s at (min (length s) (+ at n))))
+    (+= at n)
+    (++ k))
+  (when finish ((p :finish)))
+  (vec parts))
+
+(def- binary
+  "Content that holds line breaks, dashes and most of the boundary."
+  (string "line\r\n--" (string/slice b 0 -3) "\r\n\r\n--\0\xFF end"))
+
+(def- two-files
+  (body [[(file-headers "a.txt") "hello"]
+         [(file-headers "b.bin") binary]]))
+
+(deftest params
+  (def p (multipart/params "form-data; name=\"files\"; filename=\"a;b=c.jpg\""))
+  (is (= "form-data" (p :type)))
+  (is (= "files" (get (p :params) "name")))
+  (is (= "a;b=c.jpg" (get (p :params) "filename")))
+  ; A backslash is not an escape, so a quoted value ends at the next quote.
+  (is (= "a\\b" (get ((multipart/params "f; n=\"a\\b\"") :params) "n")))
+  (is (nil? (multipart/params "f; n=\"a\\\"b\"")))
+  (def q (multipart/params "Form-Data;NAME=x; filename=\"café.jpg\" ;"))
+  (is (= "form-data" (q :type)))
+  (is (= "x" (get (q :params) "name")))
+  (is (= "café.jpg" (get (q :params) "filename")))
+  (is (= "first" (get ((multipart/params "a; k=first; K=second") :params) "k")))
+  (is (= {} ((multipart/params "form-data") :params)))
+  (is (nil? (multipart/params "")))
+  (is (nil? (multipart/params "a; b")))
+  (is (nil? (multipart/params "a; b=\"open")))
+  (is (nil? (multipart/params nil))))
+
+(deftest boundary
+  (is (= "abc" (multipart/boundary "multipart/form-data; boundary=abc")))
+  (is (= "a b" (multipart/boundary "Multipart/Form-Data; Boundary=\"a b\"")))
+  (is (= b (multipart/boundary (string "multipart/form-data; boundary=" b))))
+  (is (= 70 (length (multipart/boundary
+                      (string "multipart/form-data; boundary=" (string/repeat "x" 70))))))
+  (is (nil? (multipart/boundary
+              (string "multipart/form-data; boundary=" (string/repeat "x" 71)))))
+  (is (nil? (multipart/boundary "multipart/form-data; boundary=\"\"")))
+  (is (nil? (multipart/boundary "multipart/form-data")))
+  (is (nil? (multipart/boundary "multipart/mixed; boundary=abc")))
+  (is (nil? (multipart/boundary "text/plain")))
+  (is (nil? (multipart/boundary nil))))
+
+(deftest two-parts
+  (def parts (parse two-files))
+  (is (= 2 (length parts)))
+  (is (= "hello" ((get parts 0) :data)))
+  (is (= binary ((get parts 1) :data)))
+  (def h ((get parts 0) :headers))
+  (is (= "form-data; name=\"files\"; filename=\"a.txt\"" (get h "content-disposition")))
+  (is (= "application/octet-stream" (get h "content-type"))))
+
+(deftest every-split
+  ; The same parts whichever byte the body is split at.
+  (def expected (parse two-files))
+  (for i 1 (length two-files)
+    (is (== expected (parse two-files :chunks [i (length two-files)])) (string "split at " i))))
+
+(deftest small-chunks
+  (def expected (parse two-files))
+  (each sizes [[1] [2] [3] [7] [1 5 2] [(length b)] [(+ 4 (length b))]]
+    (is (== expected (parse two-files :chunks sizes)) (string/format "%p" sizes))))
+
+(deftest data-is-streamed
+  ; Content is handed on before the part ends, keeping back no more than a
+  ; delimiter's length.
+  (def pieces ![])
+  (def p (multipart/parser b {:part (fn [_]) :data (fn [d] (array/push! pieces d)) :end (fn [])}))
+  ((p :feed) (string "--" b "\r\n" (file-headers "big") "\r\n\r\n"))
+  ((p :feed) (string/repeat "x" 10000))
+  (is (= 1 (length pieces)))
+  (is (<= (- 10000 (length b) 4) (length (first pieces)) 10000)))
+
+(deftest preamble-and-epilogue
+  (def s (body [[(file-headers "a.txt") "hello"]]
+               :preamble "This is a preamble.\r\n"
+               :epilogue "This is an epilogue."))
+  (def parts (parse s))
+  (is (= 1 (length parts)))
+  (is (= "hello" ((first parts) :data))))
+
+(deftest empty-parts
+  (is (= [] (parse (string "--" b "--\r\n"))))
+  (def parts (parse (body [[(file-headers "empty") ""]])))
+  (is (= 1 (length parts)))
+  (is (= "" ((first parts) :data)))
+  ; A part with no headers at all.
+  (def bare (parse (string "--" b "\r\n\r\nbare\r\n--" b "--")))
+  (is (= {} ((first bare) :headers)))
+  (is (= "bare" ((first bare) :data))))
+
+(deftest refusals
+  ; Ended before the closing delimiter.
+  (is (thrown? (parse (string/slice two-files 0 -10))))
+  (is (thrown? (parse (string "--" b "\r\n" (file-headers "a") "\r\n\r\nno end"))))
+  (is (thrown? (parse "no delimiter at all")))
+  ; Not a line break or "--" after a delimiter.
+  (is (thrown? (parse (string "--" b "xx\r\n\r\n\r\n--" b "--"))))
+  ; A header line with no colon.
+  (is (thrown? (parse (string "--" b "\r\nno colon\r\n\r\nx\r\n--" b "--"))))
+  ; Headers that never end, or end too late.
+  (is (thrown? (parse (string "--" b "\r\nX-Long: " (string/repeat "x" 9000))
+                      :finish false)))
+  (is (thrown? (parse (string "--" b "\r\nX-Long: " (string/repeat "x" 9000) "\r\n\r\nx\r\n--" b "--")))))
+
+(run-tests!)

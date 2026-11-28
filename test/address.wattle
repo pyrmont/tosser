@@ -1,0 +1,32 @@
+(import ../deps/gum/test :prefix "")
+(import ../lib/address)
+
+(def- hex-token
+  (peg/compile '(* (repeat 32 (set "0123456789abcdef")) -1)))
+
+(def- ipv4
+  (peg/compile '(* (repeat 3 (* (between 1 3 :d) ".")) (between 1 3 :d) -1)))
+
+(deftest token
+  (def t (address/token))
+  (is (string? t))
+  (is (peg/match hex-token t) t)
+  (is (not= t (address/token))))
+
+(deftest url
+  (is (= "http://10.0.1.2:8080/abc" (address/url "10.0.1.2" 8080 "abc")))
+  (is (= "http://[fe80::1]:8080/abc" (address/url "fe80::1" 8080 "abc"))))
+
+(deftest lan-address
+  ; The machine running the tests may have no network, in which case there
+  ; is no address to find.
+  (def a (address/lan-address))
+  (is (or (nil? a) (peg/match ipv4 a)) (string/format "%p" a)))
+
+(deftest advertised-host
+  (is (= "10.0.1.2" (address/advertised-host "10.0.1.2")))
+  (is (= "127.0.0.1" (address/advertised-host "127.0.0.1")))
+  (is (= (address/lan-address) (address/advertised-host "0.0.0.0")))
+  (is (= (address/lan-address) (address/advertised-host "::"))))
+
+(run-tests!)

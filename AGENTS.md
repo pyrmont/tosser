@@ -33,6 +33,7 @@ tosser/
 │   ├── page.wattle      # HTML for the upload page and the result pages
 │   └── version.wattle   # Version label, fixed at compile time
 ├── test/
+│   ├── address.wattle     # Tokens, URLs and the LAN address
 │   ├── qr.wattle          # Code words, error correction, masks, whole symbols
 │   ├── render.wattle      # Quiet zone, half blocks and colours
 │   ├── multipart.wattle   # Parsing, including bodies split at every offset
@@ -184,9 +185,11 @@ fails to parse or means something else:
   the body of a short function is a collection literal, it needs `do`, as
   in `#(do {:path $})`.
 - **Quasiquote is a backtick and unquote is `~`**, as in a PEG grammar that
-  calls a function: `` `(/ (<- :d) ~f) ``. A backtick is not a string
-  delimiter. Use `"..."` or a raw string, `"""..."""`, which drops the line
-  break before its closing quotes. Docstrings use `"""`.
+  calls a function: `` `(/ (<- :d) ~f) ``. A grammar with nothing to
+  unquote takes a plain quote, `'(* :d+ -1)`; `~(...)` is an error. A
+  backtick is not a string delimiter. Use `"..."` or a raw string,
+  `"""..."""`, which drops the line break before its closing quotes.
+  Docstrings use `"""`.
 - **Parameter lists are vectors**, `& rest` binds a vector, and named options
   are `& {:keys [a b] :or {a 1}}`. Map patterns put the binding first:
   `{name :name}`.

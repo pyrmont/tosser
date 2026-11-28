@@ -1,0 +1,156 @@
+; A streaming parser for multipart/form-data bodies (RFC 7578). The body is
+; fed to the parser in chunks as it is read from the socket, and the parser
+; calls handlers as each part starts, as its content arrives and as it ends,
+; so a part's content is never held in memory in full.
+
+(def max-header-bytes
+  "The most bytes the headers of one part may take."
+  8192)
+
+(def max-boundary-length
+  "The longest boundary RFC 2046 allows."
+  70)
+
+(def- params-grammar
+  (peg/compile
+    '{:ws (any (set " \t"))
+      :token (some (if-not (set " \t;=\"") 1))
+      :quoted (* "\"" (<- (any (if-not "\"" 1))) "\"")
+      :value (+ :quoted (<- :token))
+      :param (group (* :ws ";" :ws (<- :token) :ws "=" :ws :value))
+      :main (* :ws (<- :token) (any :param) (any (set " \t;")) -1)}))
+
+(defn params
+  """
+  Parses a header value with parameters, such as `form-data; name="a"`.
+  Returns a map of the value's `:type`, in lower case, and its `:params`, a
+  map from each parameter's name, in lower case, to its value. The first of
+  two parameters with the same name is kept. Returns nil if s cannot be
+  parsed.
+
+  Quoted values are taken as they are, up to the next `"`. Browsers write a
+  `"` in a file name as `%22` rather than escaping it.
+  """
+  [s]
+  (when-let [m (and s (peg/match params-grammar s))]
+    (var ps {})
+    (each [k v] (slice m 1)
+      (def key (string/ascii-lower k))
+      (unless (has-key? ps key)
+        (set ps (assoc ps key v))))
+    {:type (string/ascii-lower (first m)) :params ps}))
+
+(defn boundary
+  """
+  Returns the boundary from the value of a Content-Type header, or nil if
+  the type is not multipart/form-data or the boundary is missing or longer
+  than `max-boundary-length`.
+  """
+  [content-type]
+  (when-let [p (params content-type)]
+    (def b (get (p :params) "boundary"))
+    (when (and (= "multipart/form-data" (p :type))
+               b
+               (<= 1 (length b) max-boundary-length))
+      b)))
+
+(defn- parse-headers
+  "Parses a block of header lines into a map from lower case name to value."
+  [block]
+  (var headers {})
+  (each line (string/split "\r\n" block)
+    (def i (string/find ":" line))
+    (assertf i "malformed header in multipart body: %p" line)
+    (def name (string/ascii-lower (string/trim (string/slice line 0 i))))
+    (unless (has-key? headers name)
+      (set headers (assoc headers name (string/trim (string/slice line (+ i 1)))))))
+  headers)
+
+(defn parser
+  """
+  Returns a parser for a body whose parts are separated by boundary. The
+  parser is a map of two functions:
+
+  - `:feed` takes the next chunk of the body.
+  - `:finish` takes no arguments and raises an error if the body has not
+    reached its closing delimiter.
+
+  handlers is a map of functions, called as the body is fed:
+
+  - `:part` with the headers of each part as it starts, a map from lower
+    case name to value.
+  - `:data` with each piece of the part's content, a string, in order.
+  - `:end` with no arguments when the part's content is complete.
+
+  `:feed` raises an error if the body is malformed. Bytes before the first
+  delimiter and after the closing one are ignored.
+  """
+  [boundary handlers]
+  (def delim (string "\r\n--" boundary))
+  (def keep (- (length delim) 1))
+  (def {on-part :part on-data :data on-end :end} handlers)
+  ; Starting with a line break lets a delimiter at the very start of the
+  ; body be found like every other.
+  (def buf (buffer "\r\n"))
+  (var state :preamble)
+
+  (defn drop! [n]
+    (def rest (string/slice buf n))
+    (buffer/clear! buf)
+    (buffer/push! buf rest))
+
+  (defn step
+    "Takes what it can from buf for the current state. Returns whether it
+    made progress."
+    []
+    (case state
+      :preamble
+      (if-let [i (string/find delim buf)]
+        (do (drop! (+ i (length delim))) (set state :delimiter) true)
+        (do (when (> (length buf) keep) (drop! (- (length buf) keep))) false))
+
+      :delimiter
+      (cond
+        (< (length buf) 2) false
+        (string/has-prefix? "--" buf) (do (set state :done) true)
+        (string/has-prefix? "\r\n" buf) (do (drop! 2) (set state :headers) true)
+        (error "malformed delimiter in multipart body"))
+
+      :headers
+      (if (string/has-prefix? "\r\n" buf)
+        (do (drop! 2) (on-part {}) (set state :body) true)
+        (if-let [i (string/find "\r\n\r\n" buf)]
+          (do
+            (assertf (<= i max-header-bytes) "multipart headers too long")
+            (def block (string/slice buf 0 i))
+            (drop! (+ i 4))
+            (on-part (parse-headers block))
+            (set state :body)
+            true)
+          (do
+            (assertf (<= (length buf) max-header-bytes) "multipart headers too long")
+            false)))
+
+      :body
+      (if-let [i (string/find delim buf)]
+        (do
+          (when (> i 0) (on-data (string/slice buf 0 i)))
+          (drop! (+ i (length delim)))
+          (on-end)
+          (set state :delimiter)
+          true)
+        (do
+          (def safe (- (length buf) keep))
+          (when (> safe 0)
+            (on-data (string/slice buf 0 safe))
+            (drop! safe))
+          false))
+
+      :done
+      (do (buffer/clear! buf) false)))
+
+  {:feed (fn [chunk]
+           (buffer/push! buf chunk)
+           (while (step)))
+   :finish (fn []
+             (assertf (= state :done) "multipart body ended early"))})
