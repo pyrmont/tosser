@@ -14,7 +14,7 @@
   (is (not= t (address/token))))
 
 (deftest url
-  (is (= "http://10.0.1.2:8080/abc" (address/url "10.0.1.2" 8080 "abc")))
+  (is (= "http://192.0.2.10:8080/abc" (address/url "192.0.2.10" 8080 "abc")))
   (is (= "http://[fe80::1]:8080/abc" (address/url "fe80::1" 8080 "abc"))))
 
 (deftest lan-address
@@ -24,7 +24,7 @@
   (is (or (nil? a) (peg/match ipv4 a)) (string/format "%p" a)))
 
 (deftest advertised-host
-  (is (= "10.0.1.2" (address/advertised-host "10.0.1.2")))
+  (is (= "192.0.2.10" (address/advertised-host "192.0.2.10")))
   (is (= "127.0.0.1" (address/advertised-host "127.0.0.1")))
   (is (= (address/lan-address) (address/advertised-host "0.0.0.0")))
   (is (= (address/lan-address) (address/advertised-host "::"))))
