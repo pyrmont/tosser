@@ -52,6 +52,8 @@ tosser/
 │   ├── tosser.1.predoc  # Man page source (Predoc)
 │   └── tosser.1         # Generated man page (committed)
 ├── deps/gum/            # Vendored with `wattle gum args test`
+├── .github/workflows/
+│   └── test.yml         # Builds Wattle, builds Tosser, runs the tests
 ├── info.edn             # Project and build declaration
 ├── CHANGELOG.md         # Changes by release, with an Unreleased section
 └── RELEASING.md         # Steps for making a release

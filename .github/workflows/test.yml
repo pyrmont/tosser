@@ -1,0 +1,45 @@
+name: test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    # The tests wait on sockets and channels, and a test that deadlocks rather
+    # than failing would otherwise hold the runner for the default 360 minutes.
+    # Building Wattle from a cold cache takes about five minutes.
+    timeout-minutes: 15
+    steps:
+      - name: Check out Tosser
+        uses: actions/checkout@v7
+        with:
+          path: tosser
+      - name: Check out Wattle
+        uses: actions/checkout@v7
+        with:
+          repository: pyrmont/wattle
+          path: wattle
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build Wattle
+        run: zig build
+        working-directory: wattle
+      - name: Build Tosser
+        run: ../wattle/zig-out/bin/wattle -p ../wattle/zig-out build exe
+        working-directory: tosser
+      - name: Run tests
+        run: ../wattle/zig-out/bin/wattle test
+        working-directory: tosser
