@@ -1,5 +1,7 @@
 name: release
 
+# Run with the tag of the release, as in
+# `gh workflow run release.yml -f version=v0.2.0`. See RELEASING.md.
 on:
   workflow_dispatch:
     inputs:
