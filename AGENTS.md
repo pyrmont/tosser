@@ -53,7 +53,8 @@ tosser/
 │   └── tosser.1         # Generated man page (committed)
 ├── deps/gum/            # Vendored with `wattle gum args test`
 ├── .github/workflows/
-│   └── test.yml         # Builds Wattle, builds Tosser, runs the tests
+│   ├── test.yml         # Builds Wattle, builds Tosser, runs the tests
+│   └── release.yml      # Builds release archives and drafts a GitHub release
 ├── info.edn             # Project and build declaration
 ├── README.md            # Building, installing and using; the help text
 ├── LICENSE              # MIT
