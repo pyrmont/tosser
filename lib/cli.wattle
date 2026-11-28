@@ -1,0 +1,184 @@
+(import ../deps/gum/args)
+(import ./address)
+(import ./files)
+(import ./qr)
+(import ./render)
+(import ./server)
+(import ./version)
+
+(def defaults
+  "The settings used when no option is given."
+  {:host "0.0.0.0"
+   :port 0
+   :dir "."
+   :limit server/default-limit})
+
+(def- common-rules
+  ["--host" {:help    "The address to listen on and to put in the URL. By default, Tosser listens on every interface and uses this machine's address on the local network."
+             :kind    :single
+             :proxy   "address"
+             :short   "H"}
+   "--port" {:help    "The port to listen on. By default, the system picks a free port."
+             :kind    :single
+             :proxy   "port"
+             :short   "p"}])
+
+(def config
+  "The configuration for Argy-Bargy"
+  {:rules ["--version" {:help  "Show version information."
+                        :kind  :flag
+                        :noex? true
+                        :short "v"}
+           "-------------------------------------------"]
+   :info {:about "Move files between this computer and a phone on the same network. Tosser prints a QR code that opens a page on the phone, and exits once a transfer completes."}
+   :subs ["send"    {:help "Send a file to the phone."
+                     :rules [:file {:help "The file to send."
+                                    :req? true}
+                             |common-rules]}
+          "receive" {:help "Receive files from the phone."
+                     :rules [:dir {:help "The directory to save files in. (Default: the current directory)"}
+                             |common-rules
+                             "--limit" {:help    "The largest upload accepted, in bytes or with a suffix of K, M or G (powers of 1024)."
+                                        :default "2G"
+                                        :kind    :single
+                                        :proxy   "size"
+                                        :short   "l"}]}]})
+
+(defn- parse-port [s]
+  (def n (scan-number s))
+  (assertf (and n (int? n) (<= 0 n 65535)) "invalid port: %s" s)
+  n)
+
+(def- size-peg
+  (peg/compile '(* (<- (some :d)) (<- (? (set "kKmMgG"))) -1)))
+
+(defn parse-size
+  "Returns the bytes in s, digits with an optional K, M or G suffix."
+  [s]
+  (def m (peg/match size-peg s))
+  (assertf m "invalid size: %s" s)
+  (def [digits suffix] m)
+  (def n (* (scan-number digits)
+            (case (string/ascii-lower suffix)
+              "" 1
+              "k" 1024
+              "m" 1048576
+              "g" 1073741824)))
+  (assertf (> n 0) "invalid size: %s" s)
+  n)
+
+(defn settings
+  """
+  Returns the settings for a subcommand, sub, from `args/parse-args`: a map
+  with `:mode` (`:send` or `:receive`), the keys of `defaults`, and `:file`
+  for send. Raises an error if a value is invalid or the file or directory
+  cannot be used.
+  """
+  [sub]
+  (def opts (sub :opts))
+  (def params (sub :params))
+  (def base (assoc defaults
+                   :host (or (opts "host") (defaults :host))
+                   :port (if (opts "port") (parse-port (opts "port")) (defaults :port))))
+  (case (sub :cmd)
+    "send"
+    (let [file (params :file)]
+      (assertf (= :file (os/stat file :mode)) "not a file: %s" file)
+      (assoc base :mode :send :file file))
+    "receive"
+    (let [dir (or (params :dir) (defaults :dir))]
+      (assertf (= :directory (os/stat dir :mode)) "not a directory: %s" dir)
+      (assoc base :mode :receive :dir dir :limit (parse-size (opts "limit"))))))
+
+(def forbidden
+  """
+  The capabilities given up once the server is listening and the address is
+  known. Tosser keeps reading and writing files, accepting connections and
+  exiting.
+  """
+  [:asm :chroot :compile :env :ffi :locale :modules :net-connect
+   :sandbox :signal :subprocess :threads :unmarshal])
+
+(defn- size-text [n]
+  (cond
+    (< n 1024) (string n (if (= n 1) " byte" " bytes"))
+    (< n 1048576) (string/format "%.1f KiB" (/ n 1024))
+    (< n 1073741824) (string/format "%.1f MiB" (/ n 1048576))
+    (string/format "%.1f GiB" (/ n 1073741824))))
+
+(defn- report
+  "Prints what a completed transfer, result, did."
+  [result]
+  (case (result :mode)
+    :send
+    (print "Sent " (result :path) ".")
+    :receive
+    (do
+      (each f (result :files)
+        (print "Saved " (f :path) " (" (size-text (f :bytes)) ")")
+        (print "  SHA-256: " (f :sha256)))
+      (each name (result :skipped)
+        (print "Skipped " (string/format "%q" name) ": the name cannot be used"))))
+  (flush))
+
+(defn serve
+  """
+  Starts the server with settings, gives up the capabilities in `forbidden`,
+  and prints the QR code and the URL. Returns the map from `server/start`.
+  """
+  [settings]
+  (def host (address/advertised-host (settings :host)))
+  (assertf host "cannot find this computer's address on the local network; give one with --host")
+  (def digest (when (= :send (settings :mode)) (files/sha256 (settings :file))))
+  (def s (assoc settings :token (address/token)))
+  (def srv (server/start s))
+  (sandbox |forbidden)
+  (def [_ port] (net/localname (srv :server)))
+  (def url (address/url host port (s :token)))
+  (prin (render/ansi (qr/encode url)))
+  (print)
+  (print "Scan the code, or open " url)
+  (print)
+  (case (s :mode)
+    :send
+    (do
+      (print "Sending " (s :file) " (" (size-text (os/stat (s :file) :size)) ")")
+      (print "  SHA-256: " digest))
+    :receive
+    (print "Receiving into " (s :dir) " (up to " (size-text (s :limit)) ")"))
+  (flush)
+  srv)
+
+(defn run [argv]
+  (def parsed (args/parse-args "tosser" config argv))
+  ; The root's :help and :err hold those of a subcommand too.
+  (def sub (parsed :sub))
+  (def err (parsed :err))
+  (def help (parsed :help))
+  (cond
+    (not (empty? help))
+    (do
+      (prin help)
+      (os/exit (if (or (get-in parsed [:opts "help"]) (get-in sub [:opts "help"])) 0 1)))
+
+    (get-in parsed [:opts "version"])
+    (print version/value)
+
+    (not (empty? err))
+    (do
+      (eprin err)
+      (os/exit 1))
+
+    (try
+      (do
+        (def srv (serve (settings sub)))
+        (def result (ev/take (srv :done)))
+        (:close (srv :server))
+        (print)
+        (report result)
+        (os/exit 0))
+      ([e]
+        (eprint "tosser: " e)
+        (os/exit 1)))))
+
+(defn main [script & args] (run args))

@@ -1,0 +1,39 @@
+(import ../deps/gum/test :prefix "")
+(import ../deps/gum/args)
+(import ../lib/cli)
+(import ../lib/server)
+
+(defn- sub [& argv]
+  ((args/parse-args "tosser" cli/config argv) :sub))
+
+(deftest parse-size
+  (is (= 1 (cli/parse-size "1")))
+  (is (= 2048 (cli/parse-size "2K")))
+  (is (= 2048 (cli/parse-size "2k")))
+  (is (= (* 5 1048576) (cli/parse-size "5M")))
+  (is (= (* 2 1073741824) (cli/parse-size "2G")))
+  (is (= server/default-limit (cli/parse-size "2G")))
+  (each bad ["" "0" "0K" "G" "1.5G" "-1" "1T" "1 G" "1GB"]
+    (is (thrown? (cli/parse-size bad)) bad)))
+
+(deftest send-settings
+  (is (== {:mode :send :file "info.edn" :host "0.0.0.0" :port 0 :dir "."
+           :limit server/default-limit}
+          (cli/settings (sub "send" "info.edn"))))
+  (def s (cli/settings (sub "send" "info.edn" "-H" "10.0.0.5" "-p" "8080")))
+  (is (= "10.0.0.5" (s :host)))
+  (is (= 8080 (s :port)))
+  (is (thrown? (cli/settings (sub "send" "missing.txt"))))
+  (is (thrown? (cli/settings (sub "send" "lib"))))
+  (is (thrown? (cli/settings (sub "send" "info.edn" "-p" "65536")))))
+
+(deftest receive-settings
+  (is (== {:mode :receive :dir "." :host "0.0.0.0" :port 0 :limit server/default-limit}
+          (cli/settings (sub "receive"))))
+  (def s (cli/settings (sub "receive" "lib" "-l" "10M")))
+  (is (= "lib" (s :dir)))
+  (is (= 10485760 (s :limit)))
+  (is (thrown? (cli/settings (sub "receive" "info.edn"))))
+  (is (thrown? (cli/settings (sub "receive" "missing")))))
+
+(run-tests!)

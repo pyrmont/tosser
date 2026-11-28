@@ -72,3 +72,23 @@
           (error e))))
     (++ n))
   result)
+
+(defn hex
+  "Returns bytes, a string or buffer, as lowercase hex."
+  [bytes]
+  (def out !"")
+  (each b bytes
+    (buffer/push! out (string/format "%02x" b)))
+  (string out))
+
+(defn sha256
+  "Returns the SHA-256 digest of the file at path, as lowercase hex."
+  [path]
+  (def h (crypto/hasher :sha256))
+  (def f (file/open path :rb))
+  (assertf f "cannot open %s" path)
+  (defer (file/close f)
+    (def buf (buffer/new 65536))
+    (while (do (buffer/clear! buf) (file/read f 65536 buf))
+      (crypto/update! h buf)))
+  (hex (crypto/digest h)))

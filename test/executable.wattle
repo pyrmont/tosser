@@ -1,0 +1,160 @@
+(import ../deps/gum/test :prefix "")
+(import ../res/helpers/util :as h)
+(import ../lib/files)
+
+; These tests run the executable that `wattle build exe` writes, so build it
+; first and run from the project root.
+(def- exe "zig-out/bin/tosser")
+
+(unless (= :file (os/stat exe :mode))
+  (error (string "cannot find " exe " (run `wattle build exe` from the project root)")))
+
+(def- dir "tmp/test/executable")
+
+; Each run reads standard input from /dev/null, so a run cannot wait for input
+; when the tests run in a terminal.
+(defn- run [& args]
+  (with [null (file/open "/dev/null" :r)]
+    (def env {"PATH" (os/getenv "PATH")
+              :in null :out :pipe :err :pipe})
+    (def proc (os/spawn [exe |args] :pe env))
+    (def out (:read (proc :out) :all))
+    (def err (:read (proc :err) :all))
+    [(os/proc-wait proc) out err]))
+
+(deftest cli-help
+  (def [exit-code out err] (run "--help"))
+  (def msg
+    """
+    Usage: tosser <subcommand> [<args>]
+
+    Move files between this computer and a phone on the same network. Tosser prints a QR code that opens a page on the
+    phone, and exits once a transfer completes.
+
+    Options:
+
+     -v, --version    Show version information.
+
+     -h, --help       Show this help message.
+
+    Subcommands:
+
+     send       Send a file to the phone.
+     receive    Receive files from the phone.
+
+    For more information on each subcommand, type 'tosser help <subcommand>'.
+    """)
+  (is (= 0 exit-code))
+  (is (== (string msg "\n") out))
+  (is (= nil err)))
+
+(deftest cli-subcommand-help
+  (def [code out _] (run "send" "--help"))
+  (is (= 0 code))
+  (is (string/has-prefix? "Usage: tosser send [--host <address>] [--port <port>] <file>\n" out))
+  (def [code out _] (run "help" "receive"))
+  (is (= 0 code))
+  (is (string/has-prefix? "Usage: tosser receive [--host <address>] [--port <port>] [--limit <size>] [<dir>]\n" out)))
+
+(deftest cli-version
+  ; The label is :version from info.edn, followed for DEVEL by the commit.
+  (def version (get (first (parse-all (slurp "info.edn"))) :version))
+  (def [exit-code out err] (run "--version"))
+  (is (= 0 exit-code))
+  (is (string/has-prefix? version out))
+  (is (= nil err)))
+
+(deftest cli-errors
+  (defn check [expected & args]
+    (def [code out err] (run |args))
+    (is (= 1 code) (string/format "%p" args))
+    (is (= nil out) (string/format "%p" args))
+    (is (== expected err) (string/format "%p" args)))
+  (check "tosser: no subcommand provided\nTry 'tosser --help' for more information.\n")
+  (check "tosser send: file is required\nTry 'tosser send --help' for more information.\n" "send")
+  (check "tosser: not a file: nope\n" "send" "nope")
+  (check "tosser: not a file: res\n" "send" "res")
+  (check "tosser: not a directory: info.edn\n" "receive" "info.edn")
+  (check "tosser: invalid size: 5Q\n" "receive" "-l" "5Q")
+  (check "tosser: invalid size: 0\n" "receive" "-l" "0")
+  (check "tosser: invalid port: http\n" "receive" "-p" "http"))
+
+; Starts the executable with args and returns `[proc url out]` once it has
+; printed what it is sending or receiving. out is the buffer its standard
+; output is read into.
+(defn- start [& args]
+  (with [null (file/open "/dev/null" :r)]
+    (def proc (os/spawn [exe |args "-H" "127.0.0.1"] :pe
+                        {"PATH" (os/getenv "PATH") :in null :out :pipe :err :pipe}))
+    (def out !"")
+    (while (and (not (peg/match '(* (thru (+ "SHA-256: " "Receiving into ")) (thru "\n")) out))
+                (ev/read (proc :out) 1024 out 5)))
+    (def url (peg/match '(* (thru "open ") (<- (* "http://" (some (if-not "\n" 1))))) out))
+    (assertf url "unexpected output: %q" out)
+    [proc (first url) out]))
+
+(defn- url-parts [url]
+  (def [port path] (peg/match '(* "http://127.0.0.1:" (<- :d+) (<- (some 1))) url))
+  [(scan-number port) path])
+
+(defn- exchange [url text]
+  (def [port _] (url-parts url))
+  (with [c (net/connect "127.0.0.1" port)]
+    (net/write c text)
+    (string (or (net/read c :all) ""))))
+
+(defn- finish
+  "Waits for proc to exit. Returns `[exit-code out err]`, with the rest of its
+  output appended to out."
+  [proc out]
+  (:read (proc :out) :all out)
+  (def err (:read (proc :err) :all))
+  [(os/proc-wait proc) (string out) err])
+
+(deftest send
+  (h/rmrf dir)
+  (h/mkdirp dir)
+  (def path (string dir "/photo.bin"))
+  (def content (string (os/cryptorand 300000)))
+  (spit path content)
+  (def digest (files/hex (crypto/hash :sha256 content)))
+  (def [proc url out] (start "send" path))
+  (is (string/find "\e[" out) "prints the QR code in colour")
+  (is (string/find (string "Sending " path " (293.0 KiB)\n  SHA-256: " digest "\n") out))
+  (def [_ token-path] (url-parts url))
+  ; Refused requests do not end the run.
+  (is (string/has-prefix? "HTTP/1.1 404 " (exchange url "GET / HTTP/1.1\r\n\r\n")))
+  (def resp (exchange url (string "GET " token-path " HTTP/1.1\r\n\r\n")))
+  (is (string/has-prefix? "HTTP/1.1 200 " resp))
+  (is (string/find "filename=\"photo.bin\"" resp))
+  (is (= content (string/slice resp (+ 4 (string/find "\r\n\r\n" resp)))))
+  (def [code out err] (finish proc out))
+  (is (= 0 code))
+  (is (string/has-suffix? (string "\nSent " path ".\n") out))
+  (is (= nil err)))
+
+(deftest receive
+  (h/rmrf dir)
+  (h/mkdirp (string dir "/in"))
+  (def [proc url out] (start "receive" (string dir "/in") "-l" "1M"))
+  (is (string/find (string "Receiving into " dir "/in (up to 1.0 MiB)\n") out))
+  (def [_ token-path] (url-parts url))
+  (def b "XyZ")
+  (def body (string "--" b "\r\n"
+                    "Content-Disposition: form-data; name=\"files\"; filename=\"note.txt\"\r\n\r\n"
+                    "hello\r\n--" b "--\r\n"))
+  (def resp (exchange url (string "POST " token-path " HTTP/1.1\r\n"
+                                  "Content-Type: multipart/form-data; boundary=" b "\r\n"
+                                  "Content-Length: " (length body) "\r\n\r\n" body)))
+  (is (string/has-prefix? "HTTP/1.1 200 " resp))
+  (def [code out err] (finish proc out))
+  (is (= 0 code))
+  (is (string/has-suffix?
+        (string "\nSaved " dir "/in/note.txt (5 bytes)\n"
+                "  SHA-256: " (files/hex (crypto/hash :sha256 "hello")) "\n")
+        out))
+  (is (= "hello" (string (slurp (string dir "/in/note.txt")))))
+  (is (= nil err)))
+
+(defer (h/rmrf dir)
+  (run-tests!))

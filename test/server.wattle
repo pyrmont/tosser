@@ -1,0 +1,323 @@
+(import ../deps/gum/test :prefix "")
+(import ../res/helpers/util :as h)
+(import ../lib/files)
+(import ../lib/server)
+
+(def- dir "tmp/test/server")
+(def- token "0123456789abcdef0123456789abcdef")
+(def- boundary "----TosserTestBoundary")
+
+; The server's stderr, which the tests read instead of letting it reach the
+; terminal.
+(def- err !"")
+
+(defn- fresh []
+  (h/rmrf dir)
+  (h/mkdirp (string dir "/in"))
+  (buffer/clear! err))
+
+(defn- start-server
+  "Starts a server for mode with settings changed by tweak, a function."
+  [mode & {:keys [tweak] :or {tweak identity}}]
+  (def s (tweak {:mode mode
+                 :host "127.0.0.1"
+                 :port 0
+                 :token token
+                 :file (string dir "/send.bin")
+                 :dir (string dir "/in")
+                 :read-timeout 0.5
+                 :idle-timeout 0.5}))
+  (with-dyns [*err* err]
+    (server/start s)))
+
+(defn- port-of [srv] (get (net/localname (srv :server)) 1))
+
+(defn- parse-response [resp]
+  (def i (string/find "\r\n\r\n" resp))
+  (def head (if i (string/slice resp 0 i) resp))
+  (def lines (string/split "\r\n" head))
+  (var headers {})
+  (each l (slice lines 1)
+    (def j (string/find ":" l))
+    (set headers (assoc headers (string/ascii-lower (string/slice l 0 j))
+                        (string/trim (string/slice l (+ j 1))))))
+  {:status (scan-number (get (string/split " " (first lines)) 1 ""))
+   :headers headers
+   :body (if i (string/slice resp (+ i 4)) "")})
+
+(defn- exchange
+  "Sends text to the server and returns the response as a map."
+  [srv text]
+  (with [c (net/connect "127.0.0.1" (port-of srv))]
+    (net/write c text)
+    (parse-response (string (or (net/read c :all) "")))))
+
+(defn- request [srv method path & {:keys [headers body]}]
+  (def buf !"")
+  (buffer/push! buf method " " path " HTTP/1.1\r\nHost: localhost\r\n")
+  (each [k v] (pairs (or headers {})) (buffer/push! buf k ": " v "\r\n"))
+  (when body
+    (buffer/push! buf "Content-Length: " (string (length body)) "\r\n"))
+  (buffer/push! buf "\r\n" (or body ""))
+  (exchange srv (string buf)))
+
+(defn- multipart-body
+  "Builds a body from files, each a vector of a file name and content."
+  [files]
+  (def out !"")
+  (each [name content] files
+    (buffer/push! out "--" boundary "\r\n"
+                  "Content-Disposition: form-data; name=\"files\"; filename=\"" name "\"\r\n"
+                  "Content-Type: application/octet-stream\r\n\r\n"
+                  content "\r\n"))
+  (buffer/push! out "--" boundary "--\r\n")
+  (string out))
+
+(def- form-type (string "multipart/form-data; boundary=" boundary))
+
+(defn- upload [srv files]
+  (request srv "POST" (string "/" token)
+           :headers {"Content-Type" form-type}
+           :body (multipart-body files)))
+
+(defn- saved
+  "Returns the names in the upload directory, sorted."
+  []
+  (sort (os/dir (string dir "/in"))))
+
+(defn- in-file [name] (string (slurp (string dir "/in/" name))))
+
+(defn- stop [srv] (:close (srv :server)))
+
+;;; Parsing
+
+(deftest parse-head
+  (is (== {:method "GET" :target "/a" :headers {"host" "x" "content-length" "2"}}
+          (server/parse-head "GET /a HTTP/1.1\r\nHost: x\r\nContent-Length:  2 ")))
+  (is (nil? (server/parse-head "hello")))
+  (is (nil? (server/parse-head "GET /a HTTP/2.0")))
+  (is (nil? (server/parse-head "GET a HTTP/1.1")))
+  (is (nil? (server/parse-head "GET /a HTTP/1.1\r\nno colon")))
+  (is (nil? (server/parse-head "POST /a HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2")))
+  (is (nil? (server/parse-head "POST /a HTTP/1.1\r\nContent-Type: a\r\nContent-Type: b"))))
+
+(deftest authorized
+  (def s {:token "abc"})
+  (is (server/authorized? s "/abc"))
+  (is (server/authorized? s "/abc?x=1"))
+  (is (not (server/authorized? s "/")))
+  (is (not (server/authorized? s "/ab")))
+  (is (not (server/authorized? s "/abcd")))
+  (is (not (server/authorized? s "/abc/")))
+  (is (not (server/authorized? s "/ABC")))
+  (is (not (server/authorized? s "abc"))))
+
+(deftest disposition
+  (is (= "attachment; filename=\"photo.jpg\"; filename*=UTF-8''photo.jpg"
+         (server/disposition "photo.jpg")))
+  (is (= "attachment; filename=\"caf__ _x__;.txt\"; filename*=UTF-8''caf%C3%A9%20%22x%22%5C%3B.txt"
+         (server/disposition "café \"x\"\\;.txt"))))
+
+;;; Send
+
+(deftest send
+  (fresh)
+  ; Larger than a chunk, and not a multiple of one.
+  (def content (string (os/cryptorand 200000)))
+  (spit (string dir "/send.bin") content)
+  (def srv (start-server :send))
+  (defer (stop srv)
+    (def r (request srv "GET" (string "/" token)))
+    (is (= 200 (r :status)))
+    (is (= content (r :body)))
+    (is (= "200000" (get-in r [:headers "content-length"])))
+    (is (= "application/octet-stream" (get-in r [:headers "content-type"])))
+    (is (= "attachment; filename=\"send.bin\"; filename*=UTF-8''send.bin"
+           (get-in r [:headers "content-disposition"])))
+    (is (== {:mode :send :path (string dir "/send.bin") :bytes 200000}
+            (ev/take (srv :done))))
+    ; A transfer has completed, so no other starts.
+    (is (= 503 ((request srv "GET" (string "/" token)) :status)))))
+
+(deftest send-refusals
+  (fresh)
+  (spit (string dir "/send.bin") "x")
+  (def srv (start-server :send))
+  (defer (stop srv)
+    (each path ["/" "/favicon.ico" (string "/" token "x") (string "/" token "/")]
+      (def r (request srv "GET" path))
+      (is (= 404 (r :status)) path)
+      (is (= "Not found" (r :body)) path))
+    (def r (request srv "POST" (string "/" token) :body "x"))
+    (is (= 405 (r :status)))
+    (is (= "GET" (get-in r [:headers "allow"])))
+    (is (= 400 ((exchange srv "nonsense\r\n\r\n") :status)))
+    (is (zero? (ev/count (srv :done))))))
+
+(deftest send-missing-file
+  (fresh)
+  (def srv (start-server :send))
+  (defer (stop srv)
+    (is (= 500 ((request srv "GET" (string "/" token)) :status)))
+    (is (zero? (ev/count (srv :done))))
+    ; The file appears: the next request gets it.
+    (spit (string dir "/send.bin") "late")
+    (is (= "late" ((request srv "GET" (string "/" token)) :body)))))
+
+;;; Receive
+
+(deftest upload-page
+  (fresh)
+  (def srv (start-server :receive))
+  (defer (stop srv)
+    (def r (request srv "GET" (string "/" token "?from=qr")))
+    (is (= 200 (r :status)))
+    (is (= "text/html; charset=utf-8" (get-in r [:headers "content-type"])))
+    (is (string/find "enctype=\"multipart/form-data\"" (r :body)))
+    (is (string/find "multiple" (r :body)))
+    (is (= 404 ((request srv "GET" "/") :status)))
+    (is (zero? (ev/count (srv :done))))))
+
+(deftest receive
+  (fresh)
+  (spit (string dir "/in/a.txt") "existing")
+  (def srv (start-server :receive))
+  (defer (stop srv)
+    (def big (string (os/cryptorand 150000)))
+    (def r (upload srv [["a.txt" "hello"] ["../b.bin" big]]))
+    (is (= 200 (r :status)))
+    (is (string/find "a (1).txt" (r :body)))
+    (is (== ["a (1).txt" "a.txt" "b.bin"] (saved)))
+    (is (= "existing" (in-file "a.txt")))
+    (is (= "hello" (in-file "a (1).txt")))
+    (is (= big (in-file "b.bin")))
+    (defn sha [s] (files/hex (crypto/hash :sha256 s)))
+    (is (== {:mode :receive
+             :files [{:path (string dir "/in/a (1).txt") :bytes 5 :sha256 (sha "hello")}
+                     {:path (string dir "/in/b.bin") :bytes 150000 :sha256 (sha big)}]
+             :skipped []}
+            (ev/take (srv :done))))))
+
+(deftest receive-skips-unusable-names
+  (fresh)
+  (def srv (start-server :receive))
+  (defer (stop srv)
+    (def r (upload srv [[".." "x"] ["ok.txt" "fine"]]))
+    (is (= 200 (r :status)))
+    (is (== ["ok.txt"] (saved)))
+    (is (string/find "unusable names" err))
+    (is (== [".."] ((ev/take (srv :done)) :skipped)))))
+
+(deftest receive-nothing-usable
+  (fresh)
+  (def srv (start-server :receive))
+  (defer (stop srv)
+    (def none (upload srv [["" ""]]))
+    (is (= 400 (none :status)))
+    (is (string/find "No files were chosen." (none :body)))
+    (def bad (upload srv [[".." "x"]]))
+    (is (= 400 (bad :status)))
+    (is (string/find "cannot be used" (bad :body)))
+    (is (== [] (saved)))
+    (is (zero? (ev/count (srv :done))))
+    ; Neither counted as a transfer.
+    (is (= 200 ((upload srv [["c.txt" "c"]]) :status)))))
+
+(deftest receive-refusals
+  (fresh)
+  (def srv (start-server :receive :tweak #(assoc $ :limit 100)))
+  (defer (stop srv)
+    (def path (string "/" token))
+    (is (= 411 ((exchange srv (string "POST " path " HTTP/1.1\r\nContent-Type: " form-type "\r\n\r\n")) :status)))
+    (is (= 400 ((request srv "POST" path :headers {"Content-Type" form-type "Content-Length" "1x"}) :status)))
+    (def large (request srv "POST" path :headers {"Content-Type" form-type}
+                        :body (string/repeat "x" 101)))
+    (is (= 413 (large :status)))
+    (is (string/find "too large" (large :body)))
+    (is (= 400 ((request srv "POST" path :headers {"Content-Type" "text/plain"} :body "x") :status)))
+    (is (= 400 ((request srv "POST" path :body "x") :status)))
+    (is (= 501 ((request srv "POST" path :headers {"Content-Type" form-type
+                                                   "Transfer-Encoding" "chunked"}
+                         :body "x") :status)))
+    (def put (request srv "PUT" path :body "x"))
+    (is (= 405 (put :status)))
+    (is (= "GET, POST" (get-in put [:headers "allow"])))
+    ; The path is checked first: a stranger learns nothing else.
+    (is (= 404 ((request srv "PUT" "/other" :body "x") :status)))
+    (is (= 404 ((request srv "POST" "/other" :headers {"Content-Length" "99999999"}) :status)))
+    (is (== [] (saved)))
+    (is (zero? (ev/count (srv :done))))))
+
+(deftest receive-malformed
+  (fresh)
+  (def srv (start-server :receive))
+  (defer (stop srv)
+    ; The first file is complete but the body has no closing delimiter.
+    (def body (string/slice (multipart-body [["a.txt" "aaa"] ["b.txt" "bbb"]]) 0 -10))
+    (def r (request srv "POST" (string "/" token) :headers {"Content-Type" form-type} :body body))
+    (is (= 400 (r :status)))
+    (is (== [] (saved)))
+    (is (string/find "malformed upload" err))
+    (is (zero? (ev/count (srv :done))))))
+
+(defn- partial-upload
+  "Opens a connection and sends the head of an upload and part of its body.
+  Returns the connection."
+  [srv]
+  (def body (multipart-body [["part.txt" (string/repeat "p" 1000)]]))
+  (def c (net/connect "127.0.0.1" (port-of srv)))
+  (net/write c (string "POST /" token " HTTP/1.1\r\nContent-Type: " form-type
+                       "\r\nContent-Length: " (length body) "\r\n\r\n"
+                       (string/slice body 0 500)))
+  c)
+
+(defn- wait-until [pred]
+  (var n 0)
+  (while (and (not (pred)) (< n 300))
+    (ev/sleep 0.01)
+    (++ n)))
+
+(deftest receive-closed-early
+  (fresh)
+  (def srv (start-server :receive))
+  (defer (stop srv)
+    (def c (partial-upload srv))
+    (wait-until #(not (empty? (saved))))
+    (is (== ["part.txt"] (saved)) "the part is written as it arrives")
+    (:close c)
+    (wait-until #(empty? (saved)))
+    (is (== [] (saved)))
+    (is (zero? (ev/count (srv :done))))))
+
+(deftest receive-one-at-a-time
+  (fresh)
+  (def srv (start-server :receive))
+  (defer (stop srv)
+    (def c (partial-upload srv))
+    (wait-until #(not (empty? (saved))))
+    (is (= 503 ((upload srv [["other.txt" "x"]]) :status)))
+    ; The stalled upload times out and its file is removed.
+    (def r (parse-response (string (or (net/read c :all) ""))))
+    (:close c)
+    (is (= 408 (r :status)))
+    (is (== [] (saved)))
+    ; Then another upload can run.
+    (is (= 200 ((upload srv [["other.txt" "x"]]) :status)))
+    (is (== ["other.txt"] (saved)))))
+
+(deftest timeout
+  (fresh)
+  (def srv (start-server :receive))
+  (defer (stop srv)
+    (with [c (net/connect "127.0.0.1" (port-of srv))]
+      (net/write c "GET / HTTP/1.1\r\n")
+      (is (= 408 ((parse-response (string (or (net/read c :all) ""))) :status))))))
+
+(deftest too-many-connections
+  (fresh)
+  (def srv (start-server :receive :tweak #(assoc $ :max-connections 0)))
+  (defer (stop srv)
+    (is (= 503 ((request srv "GET" (string "/" token)) :status)))))
+
+(defer (h/rmrf dir)
+  (run-tests!))

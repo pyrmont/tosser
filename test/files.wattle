@@ -84,5 +84,22 @@
 (deftest create-missing-dir
   (is (thrown? (files/create "tmp/test/files-missing/none" "a.txt"))))
 
+(deftest hex
+  (is (= "" (files/hex "")))
+  (is (= "00ff10" (files/hex "\x00\xff\x10")))
+  (is (= "6869" (files/hex !"hi"))))
+
+(deftest sha256
+  (def d (fresh-dir))
+  (def path (string d "/data.bin"))
+  ; Empty, and larger than one read.
+  (spit path "")
+  (is (= "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+         (files/sha256 path)))
+  (def content (string (os/cryptorand 200000)))
+  (spit path content)
+  (is (= (files/hex (crypto/hash :sha256 content)) (files/sha256 path)))
+  (is (thrown? (files/sha256 (string d "/missing")))))
+
 (defer (h/rmrf dir)
   (run-tests!))

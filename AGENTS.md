@@ -34,12 +34,13 @@ tosser/
 │   └── version.wattle   # Version label, fixed at compile time
 ├── test/
 │   ├── address.wattle     # Tokens, URLs and the LAN address
+│   ├── cli.wattle         # Sizes and settings from options
 │   ├── qr.wattle          # Code words, error correction, masks, whole symbols
 │   ├── render.wattle      # Quiet zone, half blocks and colours
 │   ├── multipart.wattle   # Parsing, including bodies split at every offset
-│   ├── files.wattle       # Names, refusals and suffixes
+│   ├── files.wattle       # Names, refusals, suffixes and digests
 │   ├── server.wattle      # Routing and transfers over a socket
-│   └── executable.wattle  # Runs zig-out/bin/tosser
+│   └── executable.wattle  # Runs zig-out/bin/tosser, both modes end to end
 ├── res/
 │   ├── fixtures/          # Trees and reference data the tests use
 │   │   └── qr/            # Expected matrices from macOS Core Image
@@ -126,20 +127,67 @@ method and length) before its body is read. The token is compared with
   never held in memory. A body larger than `--limit` is refused; parts
   already being written for that request are removed.
 
-Tosser exits after the first send whose body was written in full, or the
-first upload whose files were all saved. Only the handler writes to the
-socket, and it shuts the server down after the response is written.
+`server/start` returns the listener and a `:done` channel. The handler
+gives the channel the result of the first transfer to complete: a send
+whose body was written in full, or an upload that saved at least one file.
+The CLI takes from the channel, closes the server and exits. Only one
+transfer runs at a time (a second gets 503), and none starts after one has
+completed. A failed transfer (a closed connection, a timeout, a malformed
+body) removes the files it saved and lets another start.
+
+Each step returns a reply map (`:status`, `:body`, `:type`, and `:reason`
+for the server's stderr; `:file` for a body sent from a file; `:done` for
+the result to report), and only the handler writes to the socket. The head
+has `read-timeout` to arrive; after that, each read of a body and each
+write of a response has `idle-timeout`, so a long transfer is not cut off
+while it keeps moving. Tests set `:read-timeout`, `:idle-timeout`,
+`:max-connections` and `:limit` in the settings.
+
+Connection fibers do not see the dynamic bindings of the code that started
+the server, so `server/handler` captures `*err*` when it is made; the tests
+rely on this to read the server's output.
+
+## Command Line
+
+`tosser send FILE` and `tosser receive [DIR]` are Gum subcommands. Both take
+`--host` and `--port`; `receive` also takes `--limit` (bytes, or with a K, M
+or G suffix; 2G by default). Gum puts the help text and errors of a
+subcommand on the root of its result as well, so `cli/run` reads them from
+there.
+
+`cli/serve` finds the advertised host, computes the digest of the file to
+send, starts the server and then calls `sandbox` with `cli/forbidden`.
+Code that runs after it cannot connect out (so the LAN address must be
+found first), read the environment, compile, spawn or unmarshal. It keeps
+file reads and writes and accepting connections. Check a change that
+touches the request path with the built executable
+(`test/executable.wattle`), not only in-process, since only the executable
+calls `sandbox`.
+
+The terminal shows the SHA-256 of the file being sent and of each file
+received (computed as it is written), for checking with an independent tool
+on the phone. The digests are not shown on the web pages: those arrive over
+plain HTTP and could be forged along with the file.
 
 ## Security
+
+Tosser does not use TLS, and Wattle has none. Anyone who can watch the
+network can read the token and the files, and anyone who can tamper with
+it can change them. The URL fragment cannot carry a key or a digest that
+helps against tampering, since the code that would check it arrives over
+the same connection. Say so plainly in the documentation rather than
+adding schemes that only appear to help.
+
 
 Tosser writes files that a stranger on the network might send it, so
 changes to request handling and saving files need tests for the refusals as
 well as for the successful path. In particular:
 
 - Nothing is read or written without the token.
-- A file name from an upload is reduced to its base name. A name that is
-  empty, `.` or `..`, or that holds a `/`, a `\` or a NUL byte after that,
-  is refused. Files are only created inside `DIR`.
+- A file name from an upload is reduced to its base name (`files/safe-name`).
+  A name that is then empty, `.` or `..`, longer than 255 bytes, or holds a
+  control character is skipped, and the skipped names are reported. Files
+  are only created inside `DIR`.
 - A name that already exists gets a suffix before its extension:
   `photo.jpg`, then `photo (1).jpg`, `photo (2).jpg`. Create files with an
   exclusive open, so an existing file is never overwritten.

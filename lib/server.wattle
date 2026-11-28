@@ -1,0 +1,434 @@
+; The HTTP server. It answers requests for `/TOKEN` and nothing else, and
+; closes the connection after every response.
+;
+; In send mode, `GET /TOKEN` answers with the file. In receive mode,
+; `GET /TOKEN` answers with the upload page and `POST /TOKEN` takes the
+; files. A request is refused on its head (path, method, length) before its
+; body is read. Only one transfer runs at a time, and once one completes the
+; server reports it on its done channel and starts no other.
+
+(import ./files)
+(import ./multipart)
+(import ./page)
+
+(def max-head
+  "The most bytes a request's line and headers can take."
+  16384)
+
+(def default-limit
+  "The most bytes an upload's body can take, unless settings has :limit."
+  (* 2 1024 1024 1024))
+
+(def read-timeout
+  "The seconds a request has to send its head, unless settings has :read-timeout."
+  10)
+
+(def idle-timeout
+  """
+  The seconds that each read of a body and each write of a response can
+  wait, unless settings has :idle-timeout. A transfer can take as long as it
+  needs as long as it keeps moving.
+  """
+  30)
+
+(def max-connections
+  "The most connections handled at once, unless settings has :max-connections. Others get 503."
+  16)
+
+(def chunk-size
+  "The bytes read from a file or a socket at a time."
+  65536)
+
+(def- reasons
+  {200 "OK"
+   400 "Bad Request"
+   404 "Not Found"
+   405 "Method Not Allowed"
+   408 "Request Timeout"
+   411 "Length Required"
+   413 "Content Too Large"
+   431 "Request Header Fields Too Large"
+   500 "Internal Server Error"
+   501 "Not Implemented"
+   503 "Service Unavailable"})
+
+(def- html-type "text/html; charset=utf-8")
+
+(defn- reply
+  """
+  Returns a reply: a status and body, with optional headers, a content type
+  (plain text unless given), a reason for the server's stderr, a file to
+  send in place of the body, and the result to report on the done channel
+  once the reply has been written in full.
+  """
+  [status body & {:keys [reason headers type file done]}]
+  {:status status :body body :reason reason :headers (or headers {})
+   :type (or type "text/plain; charset=utf-8") :file file :done done})
+
+(defn- html [status body & {:keys [reason headers done]}]
+  (reply status body :type html-type :reason reason :headers headers :done done))
+
+(defn- limit-of [settings]
+  (or (settings :limit) default-limit))
+
+;;; State
+
+(var- state
+  "The connections being answered and whether a transfer is running or done."
+  {:active 0 :busy? false})
+
+(defn- claim!
+  "Marks a transfer as running. Returns false if one already is."
+  []
+  (if (state :busy?)
+    false
+    (do (set state (assoc state :busy? true)) true)))
+
+(defn- release! []
+  (set state (assoc state :busy? false)))
+
+;;; Parsing
+
+(def- token-peg
+  (peg/compile `(* (some (+ :w (set "!#$%&'*+-.^_`|~"))) -1)))
+
+(def- digits-peg (peg/compile '(* (some :d) -1)))
+
+(defn parse-head
+  """
+  Parses head, the text of a request before its blank line, into a map with
+  `:method`, `:target` and `:headers`, a map from lower-case header names to
+  values. Returns nil if head is not a valid HTTP/1.x request line followed
+  by headers, or if Content-Length, Content-Type or Transfer-Encoding
+  appears more than once.
+  """
+  [head]
+  (def lines (string/split "\r\n" head))
+  (def parts (string/split " " (first lines)))
+  (when (and (= 3 (length parts))
+             (peg/match token-peg (get parts 0))
+             (string/has-prefix? "/" (get parts 1))
+             (has-value? ["HTTP/1.0" "HTTP/1.1"] (get parts 2)))
+    (var headers {})
+    (var ok? true)
+    (each l (array/slice lines 1)
+      (def i (string/find ":" l))
+      (if (and i (> i 0) (peg/match token-peg (string/slice l 0 i)))
+        (let [name (string/ascii-lower (string/slice l 0 i))
+              value (string/trim (string/slice l (inc i)))]
+          (when (and (get headers name)
+                     (has-value? ["content-length" "content-type" "transfer-encoding"] name))
+            (set ok? false))
+          (set headers (assoc headers name value)))
+        (set ok? false)))
+    (when ok?
+      {:method (get parts 0) :target (get parts 1) :headers headers})))
+
+(defn authorized?
+  """
+  Returns whether target, a request target, is the path of the token in
+  settings. A query string is ignored.
+  """
+  [settings target]
+  (def path (if-let [i (string/find "?" target)] (string/slice target 0 i) target))
+  (crypto/equal? path (string "/" (settings :token))))
+
+(defn check-head
+  """
+  Returns the reply that refuses request, a map from `parse-head`, before its
+  body is read, or nil if it should be answered.
+  """
+  [settings request]
+  (def method (request :method))
+  (def headers (request :headers))
+  (def declared (get headers "content-length"))
+  (cond
+    (not (authorized? settings (request :target))) (reply 404 "Not found")
+    (= :send (settings :mode))
+    (unless (= "GET" method)
+      (reply 405 "Method not allowed" :headers {"Allow" "GET"}))
+    (= "GET" method) nil
+    (not= "POST" method)
+    (reply 405 "Method not allowed" :headers {"Allow" "GET, POST"})
+    (get headers "transfer-encoding")
+    (reply 501 "Transfer-Encoding not supported")
+    (nil? declared) (reply 411 "Content-Length required")
+    (not (peg/match digits-peg declared)) (reply 400 "Bad request")
+    (or (> (length declared) 15) (> (scan-number declared) (limit-of settings)))
+    (html 413 (page/upload (limit-of settings) :message "Those files are too large.")
+          :reason (string "upload of " declared " bytes is over the limit"))
+    (nil? (multipart/boundary (get headers "content-type")))
+    (reply 400 "Expected multipart/form-data")))
+
+;;; Content-Disposition
+
+(defn- attr-char? [b]
+  (or (<= (chr "a") b (chr "z"))
+      (<= (chr "A") b (chr "Z"))
+      (<= (chr "0") b (chr "9"))
+      (has-value? (string/bytes "!#$&+-.^_`|~") b)))
+
+(defn disposition
+  """
+  Returns a Content-Disposition value that has the browser save the
+  response as a file called name. The `filename` parameter holds an ASCII
+  copy of the name, with other bytes, `"` and `\` replaced by `_`, and
+  `filename*` holds the name itself, percent-encoded as UTF-8 (RFC 6266).
+  """
+  [name]
+  (def ascii !"")
+  (def encoded !"")
+  (each b name
+    (buffer/push! ascii (if (and (<= 0x20 b 0x7E) (not= b (chr "\"")) (not= b (chr "\\")))
+                          (string/from-bytes b)
+                          "_"))
+    (buffer/push! encoded (if (attr-char? b)
+                            (string/from-bytes b)
+                            (string/format "%%%02X" b))))
+  (string "attachment; filename=\"" ascii "\"; filename*=UTF-8''" encoded))
+
+(defn- base-name [path]
+  (if-let [i (last (string/find-all "/" path))]
+    (string/slice path (+ i 1))
+    path))
+
+;;; Connections
+
+; Returns the seconds left before deadline. Raises "timeout", as net/read does
+; when its own timeout passes, if there are none.
+(defn- remaining [deadline]
+  (def left (- deadline (os/clock :monotonic)))
+  (when (<= left 0) (error "timeout"))
+  left)
+
+(defn- read-head
+  """
+  Reads from conn until the end of the head. Returns `[head rest]`, where
+  rest holds the bytes after the head, or a reply that refuses the request.
+  Returns nil if the connection closes before sending anything.
+  """
+  [conn buf deadline]
+  (var at nil)
+  (var open? true)
+  (while (and open? (nil? at) (<= (length buf) max-head))
+    (if (net/read conn 4096 buf (remaining deadline))
+      (set at (string/find "\r\n\r\n" buf))
+      (set open? false)))
+  (cond
+    at (if (> at max-head)
+         (reply 431 "Request headers too large")
+         [(string (buffer/slice buf 0 at)) (buffer/slice buf (+ at 4))])
+    (> (length buf) max-head) (reply 431 "Request headers too large")
+    (empty? buf) nil
+    (reply 400 "Bad request")))
+
+(defn- send-file
+  "Returns the reply that sends the file in settings."
+  [settings]
+  (def path (settings :file))
+  (def size (os/stat path :size))
+  (if (nil? size)
+    (do
+      (release!)
+      (reply 500 "File not found" :reason (string "cannot read " path)))
+    (reply 200 nil
+           :type "application/octet-stream"
+           :headers {"Content-Disposition" (disposition (base-name path))}
+           :file path
+           :done {:mode :send :path path :bytes size})))
+
+(defn- receive
+  """
+  Reads the body of an upload from conn, starting with rest, and saves its
+  files in the directory in settings. Returns the reply. Its result lists
+  each file saved as a map of its `:path`, its size in `:bytes` and its
+  `:sha256` digest in hex. If the body cannot be read in full or a file
+  cannot be written, removes the files it saved.
+  """
+  [settings conn request rest]
+  (def dir (settings :dir))
+  (def timeout (or (settings :idle-timeout) idle-timeout))
+  (def n (scan-number (get-in request [:headers "content-length"])))
+  (def boundary (multipart/boundary (get-in request [:headers "content-type"])))
+  (var current nil)
+  (var saved [])
+  (var skipped [])
+  (defn write-error [e] (error [:write e]))
+  (def p (multipart/parser
+           boundary
+           {:part (fn [headers]
+                    (def d (multipart/params (get headers "content-disposition")))
+                    (def filename (and d (get (d :params) "filename")))
+                    (def name (files/safe-name filename))
+                    (cond
+                      ; A form field, or an input with no file chosen.
+                      (or (nil? filename) (empty? filename)) (set current nil)
+                      (nil? name) (do (set skipped (conj skipped filename))
+                                      (set current nil))
+                      (set current (assoc (try (files/create dir name) ([e] (write-error e)))
+                                          :hasher (crypto/hasher :sha256)
+                                          :bytes 0))))
+            :data (fn [chunk]
+                    (when current
+                      (try (ev/write (current :stream) chunk) ([e] (write-error e)))
+                      (crypto/update! (current :hasher) chunk)
+                      (set current (assoc current :bytes (+ (current :bytes) (length chunk))))))
+            :end (fn []
+                   (when current
+                     (ev/close (current :stream))
+                     (set saved (conj saved {:path (current :path)
+                                             :bytes (current :bytes)
+                                             :sha256 (files/hex (crypto/digest (current :hasher)))}))
+                     (set current nil)))}))
+  (defn cleanup []
+    (when current
+      (try (ev/close (current :stream)) ([_] nil))
+      (set saved (conj saved {:path (current :path)})))
+    (each f saved (try (os/rm (f :path)) ([_] nil))))
+  (try
+    (do
+      (var got (min n (length rest)))
+      ((p :feed) (buffer/slice rest 0 got))
+      (def buf (buffer/new chunk-size))
+      (while (< got n)
+        (buffer/clear! buf)
+        (unless (net/read conn (min chunk-size (- n got)) buf timeout)
+          (error :closed))
+        (+= got (length buf))
+        ((p :feed) buf))
+      ((p :finish))
+      (cond
+        (not (empty? saved))
+        (html 200 (page/received (map #(base-name ($ :path)) saved))
+              :reason (unless (empty? skipped)
+                        (string/format "skipped files with unusable names: %p" skipped))
+              :done {:mode :receive :files saved :skipped skipped})
+        (not (empty? skipped))
+        (do
+          (release!)
+          (html 400 (page/upload (limit-of settings)
+                                 :message "Those file names cannot be used.")
+                :reason (string/format "skipped files with unusable names: %p" skipped)))
+        (do
+          (release!)
+          (html 400 (page/upload (limit-of settings) :message "No files were chosen.")))))
+    ([e]
+      (cleanup)
+      (release!)
+      (cond
+        (= e "timeout") (reply 408 "Request timeout" :reason "upload stopped")
+        (= e :closed) (error :closed)
+        (and (indexed? e) (= :write (first e)))
+        (html 500 (page/message "Not saved" "The files could not be saved.")
+              :reason (string "cannot save upload: " (get e 1)))
+        (reply 400 "Bad request" :reason (string "malformed upload: " e))))))
+
+(defn- serve-1
+  """
+  Reads one request from conn and returns `[request-line reply]`. If busy? is
+  true, the head is read and the request refused with 503.
+  """
+  [settings conn busy?]
+  (def deadline (+ (os/clock :monotonic) (or (settings :read-timeout) read-timeout)))
+  (def head (read-head conn !"" deadline))
+  (cond
+    (nil? head) [nil nil]
+    (dictionary? head) ["-" head]
+    (let [[text rest] head
+          line (first (string/split "\r\n" text))
+          request (parse-head text)]
+      (cond
+        busy? [line (reply 503 "Too many connections")]
+        (nil? request) [line (reply 400 "Bad request")]
+        (if-let [refused (check-head settings request)]
+          [line refused]
+          [line (cond
+                  (and (= :receive (settings :mode)) (= "GET" (request :method)))
+                  (html 200 (page/upload (limit-of settings)))
+                  (not (claim!))
+                  (reply 503 "Another transfer is running")
+                  (= :send (settings :mode))
+                  (send-file settings)
+                  (receive settings conn request rest))])))))
+
+(defn- respond
+  """
+  Writes reply to conn: its head, then its body or the bytes of its file.
+  """
+  [settings conn {status :status body :body headers :headers type :type file :file}]
+  (def timeout (or (settings :idle-timeout) idle-timeout))
+  (def size (if file (os/stat file :size) (length body)))
+  (def out !"")
+  (buffer/push! out "HTTP/1.1 " (string status) " " (reasons status) "\r\n")
+  (each [k v] (pairs (assoc headers
+                            "Content-Type" type
+                            "Content-Length" (string size)
+                            "Cache-Control" "no-store"
+                            "Connection" "close"))
+    (buffer/push! out k ": " v "\r\n"))
+  (buffer/push! out "\r\n")
+  (if file
+    (do
+      (net/write conn out timeout)
+      (def f (file/open file :rb))
+      (assertf f "cannot open %s" file)
+      (defer (file/close f)
+        (def buf (buffer/new chunk-size))
+        (var sent 0)
+        (while (< sent size)
+          (buffer/clear! buf)
+          (assertf (file/read f (min chunk-size (- size sent)) buf) "%s ended early" file)
+          (net/write conn buf timeout)
+          (+= sent (length buf)))))
+    (do
+      (buffer/push! out body)
+      (net/write conn out timeout))))
+
+(defn handler
+  """
+  Returns a function that answers one connection. When a transfer completes,
+  it gives the transfer's result to done, a channel. It prints the reason
+  for each refusal to err, which is `*err*` when the handler is made, since
+  the fiber for each connection does not see the dynamic bindings of its
+  caller.
+  """
+  [settings done]
+  (def err (dyn *err* stderr))
+  (defn log [line reason]
+    (with-dyns [*err* err]
+      (eprint "tosser: " (or line "-") ": " reason)
+      (flush)))
+  (fn [conn]
+    (set state (assoc state :active (+ 1 (state :active))))
+    (defer (do (set state (assoc state :active (- (state :active) 1)))
+               (:close conn))
+      (def busy? (> (state :active) (or (settings :max-connections) max-connections)))
+      (def [line result]
+        (try (serve-1 settings conn busy?)
+             ([e] (case e
+                    "timeout" ["-" (reply 408 "Request timeout")]
+                    :closed [nil nil]
+                    ["-" (reply 500 "Internal server error" :reason (string e))]))))
+      (when result
+        (def written
+          (try (do (respond settings conn result) true)
+               ([e] (log line (string "response not sent: " e)) false)))
+        (when-let [reason (result :reason)]
+          (log line reason))
+        (when-let [d (result :done)]
+          (if written
+            (ev/give done d)
+            (release!)))))))
+
+(defn start
+  """
+  Listens on the host and port in settings and answers connections there.
+  Returns a map of the `:server` stream and the `:done` channel, which is
+  given the result of the first transfer to complete. Port 0 picks a free
+  port; `net/localname` on the server gives the one chosen.
+  """
+  [settings]
+  (set state {:active 0 :busy? false})
+  (def done (ev/chan 1))
+  {:server (net/server (settings :host) (settings :port) (handler settings done))
+   :done done})
