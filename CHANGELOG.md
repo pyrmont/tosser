@@ -7,7 +7,7 @@ since the most recent release are under Unreleased.
 
 The first release of Tosser, a utility that moves files between a computer
 and a phone on the same network. Tosser prints a QR code that opens a page in
-the phone's browser, and exits once a transfer completes.
+the phone's browser, and exits once a transfer completes. Specifically:
 
 - `tosser send FILE` (or `tosser s`) serves the file as a download.
 - `tosser receive [DIR]` (or `tosser r`) serves a page that uploads one or
