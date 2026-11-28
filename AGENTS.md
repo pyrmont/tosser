@@ -46,6 +46,8 @@ tosser/
 │   │   └── qr/            # Expected matrices from macOS Core Image
 │   ├── helpers/
 │   │   └── util.wattle    # Copies a fixture to tmp/test/ (imported as `h`)
+│   ├── images/
+│   │   └── send.png       # The README's picture of `tosser s hello_world`
 │   └── tools/
 │       └── version.wattle # Sets the version (release tooling)
 ├── man/man1/

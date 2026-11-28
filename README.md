@@ -11,6 +11,8 @@ repository provides `tosser`, a command-line utility written in the
 
 [Wattle]: https://github.com/pyrmont/wattle
 
+![Tosser sending a file](res/images/send.png)
+
 When it runs, Tosser starts a web server and prints a QR code in the terminal.
 Scanning the code with the phone's camera launches the phone's browser and
 either downloads or offers to upload. Tosser exits once the transfer completes.
