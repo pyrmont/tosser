@@ -3,7 +3,7 @@
 Each release lists what changed since the release before it. The changes made
 since the most recent release are under Unreleased.
 
-## Unreleased
+## 0.1.0 (2026-11-28)
 
 The first release of Tosser, a utility that moves files between a computer
 and a phone on the same network. Tosser prints a QR code that opens a page in

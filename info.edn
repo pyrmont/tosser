@@ -1,6 +1,6 @@
 {:name "tosser"
  :group "net.inqk"
- :version "DEVEL"
+ :version "0.1.0"
  :description "Move files between a computer and a phone with a QR code"
  :author "Michael Camilleri"
  :license "MIT"
