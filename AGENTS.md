@@ -287,6 +287,9 @@ The man page source is `man/man1/tosser.1.predoc`. Regenerate
 man/man1/tosser.1` and commit both. Code blocks in Predoc use four
 backticks.
 
+The man page covers both subcommands. Keep its OPTIONS, RESPONSES and
+EXIT STATUS in step with `lib/cli.wattle` and `lib/server.wattle`.
+
 The version stays `DEVEL` in `info.edn` and the man page between releases;
 `RELEASING.md` describes a release.
 

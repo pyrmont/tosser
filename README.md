@@ -37,15 +37,17 @@ Tosser builds for Unix-like systems. Windows is not supported.
 
 ## Installing
 
-Move the `tosser` binary somewhere on your path. For example:
+Move the `tosser` binary somewhere on your path and the man page to the
+appropriate location. For example:
 
 ```console
-# use sudo or doas depending on the permissions of the target directory
+# use sudo or doas depending on the permissions of the target directories
 $ sudo cp zig-out/bin/tosser /usr/local/bin/
+$ sudo cp man/man1/tosser.1 /usr/local/share/man/man1/
 ```
 
-If you have Wattle installed, you can instead build and install `tosser`
-under your `WATTLE_PREFIX` in one step:
+If you have Wattle installed, you can instead build and install `tosser` and
+its man page under your `WATTLE_PREFIX` in one step:
 
 ```console
 $ wattle apps install https://github.com/pyrmont/tosser
@@ -54,7 +56,10 @@ $ wattle apps install https://github.com/pyrmont/tosser
 ## Using
 
 Tosser has two subcommands, `send` and `receive`, which can be shortened to
-`s` and `r`. The computer and the phone must be on the same network.
+`s` and `r`. The computer and the phone must be on the same network. See
+[`tosser(1)`][tosser-man] for the full reference (`man tosser`).
+
+[tosser-man]: man/man1/tosser.1.predoc
 
 ### Sending a File
 

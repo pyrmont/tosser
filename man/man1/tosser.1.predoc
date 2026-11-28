@@ -1,0 +1,194 @@
+---
+Title: TOSSER(1)
+Authors: Michael Camilleri <mike@inqk.net>
+Date: 2026-11-28
+Project: Tosser
+Version: DEVEL
+---
+
+NAME
+====
+
+**tosser** - move files between a computer and a phone with a QR code
+
+SYNOPSIS
+========
+
+**tosser** **send** [**-H** _address_ | **--host** _address_]
+       [**-p** _port_ | **--port** _port_] _file_
+
+**tosser** **receive** [**-H** _address_ | **--host** _address_]
+       [**-p** _port_ | **--port** _port_] [**-l** _size_ | **--limit** _size_] [_dir_]
+
+**tosser** [**-v** | **--version**]
+
+**tosser** [**-h** | **--help**]
+
+**tosser** **help** _subcommand_
+
+DESCRIPTION
+===========
+
+**tosser** moves files between this computer and a phone on the same
+network. It starts an HTTP server, prints a QR code for the server's URL in
+the terminal, and exits once a transfer completes. Scanning the code with the
+phone's camera opens the URL in the phone's browser. Nothing needs to be
+installed on the phone.
+
+**send** serves _file_ as a download. **receive** serves a page with a file
+picker that accepts one or more files, and saves the files in _dir_, or the
+current directory if _dir_ is not given. **s** and **r** are short for
+**send** and **receive**.
+
+The URL has the form ``http://<address>:<port>/<token>``. The token is 16
+random bytes in hexadecimal, made for each run. The URL is printed under the
+QR code as well, for typing in by hand.
+
+**tosser** handles one transfer at a time. A send completes when the whole
+file has been written to the connection. An upload completes when at least
+one file has been saved. A transfer that fails, because the connection closes
+or stops, or the upload cannot be read or saved, removes the files it saved,
+and **tosser** keeps running for another try.
+
+OPTIONS
+=======
+
+- **-H** _address_ | **--host** _address_:
+  The address to listen on and to put in the URL. By default, **tosser**
+  listens on every interface (``0.0.0.0``) and puts this computer's address
+  on the local network in the URL. See `<ADDRESS>`.
+
+- **-p** _port_ | **--port** _port_:
+  The port to listen on. By default, the system picks a free port.
+
+- **-l** _size_ | **--limit** _size_:
+  For **receive**, the largest upload accepted, as a number of bytes or a
+  number followed by ``K``, ``M`` or ``G`` (powers of 1024). This is the
+  size of the whole upload, all of its files together. This defaults to
+  ``2G``.
+
+- **-v** | **--version**:
+  Print the version and exit.
+
+- **-h** | **--help**:
+  Print a help message and exit. With a subcommand, print the help message
+  for that subcommand.
+
+ADDRESS
+=======
+
+Without **--host**, **tosser** finds the address of the interface that
+traffic to the wider network leaves by. It does this by connecting a UDP
+socket to a documentation address (``192.0.2.1``) and reading the socket's
+local address; no packet is sent. On a computer with more than one network,
+such as one connected to a VPN, this can be an address the phone cannot
+reach. Give the right one with **--host**.
+
+If there is no route to the wider network, **tosser** cannot find an address
+and exits; give one with **--host**.
+
+RECEIVING
+=========
+
+Each uploaded file is saved under the last component of the name the browser
+gives it. A name is skipped if it is then empty, ``.`` or ``..``, longer than
+255 bytes, or holds a control character. Skipped names are listed when the
+transfer completes. If no file in an upload can be saved, the page asks again
+and **tosser** keeps running.
+
+A file is never overwritten. If a file, directory or symlink of that name
+exists in _dir_, **tosser** adds a number before the extension:
+``photo.jpg``, then ``photo (1).jpg``, ``photo (2).jpg`` and so on.
+
+Each file is written as it arrives, so an upload is never held in memory in
+full. An upload over the limit is refused before any of it is read.
+
+OUTPUT
+======
+
+**tosser** prints the QR code, the URL, and what it is sending or where it
+is saving files. For **send**, this includes the SHA-256 digest of the file.
+When the transfer completes, it prints the file that was sent, or each file
+that was saved with its size and SHA-256 digest:
+
+````
+Saved ./photo.jpg (2.4 MiB)
+  SHA-256: 9b2a…
+````
+
+To check that a file arrived intact, compare the digest with one computed on
+the phone, such as with the Generate Hash action in the iOS Shortcuts app.
+The digests are shown only in the terminal; see `<SECURITY>`.
+
+The QR code is drawn with Unicode half blocks in black and white, so it
+needs a terminal that shows Unicode and ANSI colours.
+
+The reason for each refused request is printed to standard error.
+
+RESPONSES
+=========
+
+Each response closes the connection.
+
+- **200** with the file (**send**), the upload page, or a page that lists
+  the files saved (**receive**).
+- **400** for a request that cannot be parsed, an upload that is not
+  ``multipart/form-data`` or cannot be read, or an upload with no file that
+  can be saved. The last shows the upload page again.
+- **404** ``Not found`` for any path but ``/<token>``, whatever the method.
+- **405** for any method but GET (**send**), or GET and POST (**receive**).
+- **408** if a request's head is not sent within 10 seconds, or an upload
+  stops for 30 seconds.
+- **411** for an upload without ``Content-Length``, **413** for one over the
+  limit, **431** for headers over 16 KiB and **501** with
+  ``Transfer-Encoding``.
+- **500** if the file to send cannot be read or an upload cannot be saved.
+- **503** while another transfer is running or after one has completed, and
+  when 16 connections are already being handled.
+
+SECURITY
+========
+
+**tosser** does not use TLS. Its pages and files travel over plain HTTP, so
+anyone who can watch the network can read the URL, the token and the files,
+and anyone who can tamper with it can change them. Use **tosser** on
+networks you trust, not to move sensitive files over a public network.
+
+Without the token, every request gets the same **404**, so another device on
+the network cannot connect unless it can see the QR code or the traffic. The
+token is new for each run, and **tosser** exits after one transfer.
+
+The pages in the phone's browser could be changed along with the files, so
+**tosser** shows the digests only in the terminal.
+
+Once it is listening, **tosser** gives up the capabilities it does not need,
+including compiling code, reading the environment, making outbound
+connections and running programs.
+
+EXAMPLES
+========
+
+Send a file:
+
+````
+$ tosser s holiday.mov
+````
+
+Receive files into ``~/Downloads``, up to 500 MiB at a time:
+
+````
+$ tosser r -l 500M ~/Downloads
+````
+
+Receive files on the address of a particular interface:
+
+````
+$ tosser r --host 192.168.1.20
+````
+
+EXIT STATUS
+===========
+
+**tosser** exits with 0 once a transfer completes. It exits with 1 if its
+options are invalid, the file or directory cannot be used, no address can be
+found or it cannot listen.
