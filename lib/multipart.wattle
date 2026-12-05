@@ -15,10 +15,10 @@
   (peg/compile
     '{:ws (any (set " \t"))
       :token (some (if-not (set " \t;=\"") 1))
-      :quoted (* "\"" (<- (any (if-not "\"" 1))) "\"")
-      :value (+ :quoted (<- :token))
-      :param (group (* :ws ";" :ws (<- :token) :ws "=" :ws :value))
-      :main (* :ws (<- :token) (any :param) (any (set " \t;")) -1)}))
+      :quoted (seq "\"" ($ (any (if-not "\"" 1))) "\"")
+      :value (alt :quoted ($ :token))
+      :param (group! (seq :ws ";" :ws ($ :token) :ws "=" :ws :value))
+      :main (seq :ws ($ :token) (any :param) (any (set " \t;")) -1)}))
 
 (defn params
   """

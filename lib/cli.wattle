@@ -52,7 +52,7 @@
   n)
 
 (def- size-peg
-  (peg/compile '(* (<- (some :d)) (<- (? (set "kKmMgG"))) -1)))
+  (peg/compile '(seq ($ (some :d)) ($ (? (set "kKmMgG"))) -1)))
 
 (defn parse-size
   "Returns the bytes in s, digits with an optional K, M or G suffix."

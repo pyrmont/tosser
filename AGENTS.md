@@ -243,8 +243,8 @@ fails to parse or means something else:
   the body of a short function is a collection literal, it needs `do`, as
   in `#(do {:path $})`.
 - **Quasiquote is a backtick and unquote is `~`**, as in a PEG grammar that
-  calls a function: `` `(/ (<- :d) ~f) ``. A grammar with nothing to
-  unquote takes a plain quote, `'(* :d+ -1)`; `~(...)` is an error. A
+  calls a function: `` `(! ($ :d) ~f) ``. A grammar with nothing to
+  unquote takes a plain quote, `'(seq :d+ -1)`; `~(...)` is an error. A
   backtick is not a string delimiter. Use `"..."` or a raw string,
   `"""..."""`, which drops the line break before its closing quotes.
   Docstrings use `"""`.

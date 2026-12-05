@@ -89,14 +89,14 @@
     (def proc (os/spawn [exe |args "-H" "127.0.0.1"] :pe
                         {"PATH" (os/getenv "PATH") :in null :out :pipe :err :pipe}))
     (def out !"")
-    (while (and (not (peg/match '(* (thru (+ "SHA-256: " "Receiving into ")) (thru "\n")) out))
+    (while (and (not (peg/match '(seq (thru (alt "SHA-256: " "Receiving into ")) (thru "\n")) out))
                 (ev/read (proc :out) 1024 out 5)))
-    (def url (peg/match '(* (thru "open ") (<- (* "http://" (some (if-not "\n" 1))))) out))
+    (def url (peg/match '(seq (thru "open ") ($ (seq "http://" (some (if-not "\n" 1))))) out))
     (assertf url "unexpected output: %q" out)
     [proc (first url) out]))
 
 (defn- url-parts [url]
-  (def [port path] (peg/match '(* "http://127.0.0.1:" (<- :d+) (<- (some 1))) url))
+  (def [port path] (peg/match '(seq "http://127.0.0.1:" ($ :d+) ($ (some 1))) url))
   [(scan-number port) path])
 
 (defn- exchange [url text]
