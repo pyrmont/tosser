@@ -96,8 +96,8 @@
     [proc (first url) out]))
 
 (defn- url-parts [url]
-  (def [port path] (peg/match '(seq "http://127.0.0.1:" ($ :d+) ($ (some 1))) url))
-  [(scan-number port) path])
+  (def [port path] (peg/match '(seq "http://127.0.0.1:" ($num :d+) ($ (some 1))) url))
+  [port path])
 
 (defn- exchange [url text]
   (def [port _] (url-parts url))

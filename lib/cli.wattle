@@ -52,15 +52,15 @@
   n)
 
 (def- size-peg
-  (peg/compile '(seq ($ (some :d)) ($ (? (set "kKmMgG"))) -1)))
+  (peg/compile '(seq ($num (some :d)) ($ (? (set "kKmMgG"))) -1)))
 
 (defn parse-size
   "Returns the bytes in s, digits with an optional K, M or G suffix."
   [s]
   (def m (peg/match size-peg s))
   (assertf m "invalid size: %s" s)
-  (def [digits suffix] m)
-  (def n (* (scan-number digits)
+  (def [amount suffix] m)
+  (def n (* amount
             (case (string/ascii-lower suffix)
               "" 1
               "k" 1024
