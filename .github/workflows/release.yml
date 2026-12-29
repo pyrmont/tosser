@@ -14,11 +14,12 @@ permissions:
   contents: read
 
 jobs:
+  # As in test.yml, the macOS job runs on Namespace.
   build:
     strategy:
       matrix:
         include:
-          - os: macos-latest
+          - os: namespace-profile-tahoe-m4pro
             platform: macos
             arch: aarch64
             target: aarch64-macos

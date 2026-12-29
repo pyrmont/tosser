@@ -10,11 +10,14 @@ permissions:
   contents: read
 
 jobs:
+  # The macOS job runs on Namespace, and the label names a runner profile in the
+  # Namespace dashboard. GitHub cancels a job that is not assigned one of its own
+  # macOS runners within 15 minutes, and those runners are often short.
   build:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, namespace-profile-tahoe-m4pro]
     runs-on: ${{ matrix.os }}
     # The tests wait on sockets and channels, and a test that deadlocks rather
     # than failing would otherwise hold the runner for the default 360 minutes.
