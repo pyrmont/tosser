@@ -1,7 +1,10 @@
 # Tosser
 
+[![Latest Release][release-badge]][release-latest]
 [![Test Status][test-badge]][test-status]
 
+[release-badge]: https://img.shields.io/github/v/release/pyrmont/tosser
+[release-latest]: https://github.com/pyrmont/tosser/releases/latest
 [test-badge]: https://github.com/pyrmont/tosser/actions/workflows/test.yml/badge.svg
 [test-status]: https://github.com/pyrmont/tosser/actions/workflows/test.yml
 
